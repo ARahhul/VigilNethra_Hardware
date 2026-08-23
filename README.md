@@ -1,0 +1,217 @@
+# Stereo Depth Camera (Raspberry Pi)
+
+A dual-USB-camera **stereo vision rig** running on a Raspberry Pi that measures the
+real-world distance to an object from two side-by-side camera images — the same
+principle your two eyes use to perceive depth.
+
+The project takes you from two raw, uncalibrated USB webcams all the way to a
+**metric depth estimate in centimetres**, through four pipeline stages:
+
+```
+capture chessboard pairs  ->  calibrate + rectify  ->  verify alignment  ->  measure depth
+```
+
+> **Documentation map**
+> - **README.md** (this file) — hardware, install, and how to run each stage.
+> - **[PRINCIPLES.md](PRINCIPLES.md)** — the *what* and *why*: the theory, tools, and methods, with flowcharts and block diagrams.
+> - **[PROJECT_EXPLAINED.md](PROJECT_EXPLAINED.md)** — a full, line-by-line walkthrough of every script and decision, with diagrams.
+
+---
+
+## 1. Hardware
+
+| Item | Detail |
+|------|--------|
+| Compute | Raspberry Pi (armv7l, Debian/Raspbian, kernel 6.18.x) |
+| Cameras | 2× identical USB (UVC) webcams, MJPEG-capable |
+| USB | Both cameras on the same USB hub (root device `3f980000.usb`) |
+| Baseline | ~**9.6 cm** between the two lens centres (measured) |
+| Calibration target | Printed chessboard, **9×7 squares → 8×6 inner corners**, **26.67 mm** (1.05 in) square size |
+
+**Confirmed camera → port mapping** (verified by covering one lens and watching brightness — see `diagnostics/lr_identify.py`):
+
+| Role | USB hub port | Device path |
+|------|--------------|-------------|
+| **LEFT** | 1.3 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0` |
+| **RIGHT** | 1.2 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0` |
+
+> ⚠️ The device paths are **hardcoded** in every script. They are keyed to the
+> *physical USB port*, not the camera, so they stay stable across reboots — **but
+> if you move a camera to a different port, you must re-run `lr_identify.py` and
+> update the paths.**
+
+---
+
+## 2. Software setup
+
+The pipeline runs **on the Pi**, headless, over SSH (no display required).
+
+### 2.1 System packages
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-pip python3-opencv v4l-utils
+```
+
+`v4l-utils` gives you `v4l2-ctl` for inspecting what resolutions/formats the
+cameras actually support.
+
+### 2.2 Python packages
+
+OpenCV and NumPy are the only two dependencies. If you prefer pip over the apt
+OpenCV build:
+
+```bash
+pip3 install numpy opencv-python
+```
+
+Verify OpenCV can see the cameras:
+
+```bash
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0 --list-formats-ext
+```
+
+> **Resolution note:** 320×240 is *not* a supported discrete MJPEG size on these
+> cameras. The project standardised on **352×288** (nearest 4:3 match). Keep this
+> consistent across capture and depth stages — calibration intrinsics are tied to
+> the resolution they were computed at.
+
+### 2.3 Get the code onto the Pi
+
+This repo holds the archived copy. To deploy to the Pi, copy the pipeline scripts
+into the home directory (they expect to run from a directory that also contains
+`calib_pairs/` and `stereo_calibration.npz`):
+
+```bash
+scp pipeline/*.py diagnostics/*.py diagnostics/*.sh vie@<pi-ip>:~/
+```
+
+---
+
+## 3. Running the pipeline
+
+Run these **in order**, from the Pi home directory. Each stage produces the input
+the next stage needs.
+
+### Stage 0 (once) — identify which camera is which
+
+```bash
+python3 lr_identify.py
+# Cover ONE lens when prompted; the port whose brightness drops is that lens.
+```
+
+### Stage 1 — capture calibration pairs
+
+```bash
+python3 capture_calibration_pairs.py
+```
+
+- Hold the chessboard in **many different poses** (angles, distances, positions
+  across the frame). A pair auto-saves the moment **both** cameras cleanly detect
+  the full board.
+- Saves to `./calib_pairs/chessboard-L{n}.png` / `chessboard-R{n}.png`.
+- Target **≥ 15–30 pairs**. `Ctrl+C` to stop early.
+
+### Stage 2 — calibrate + rectify
+
+```bash
+python3 run_stereo_calibration.py
+```
+
+- Detects corners in every pair, runs per-camera then stereo calibration, and
+  computes the rectification maps.
+- Writes **`stereo_calibration.npz`** (intrinsics, extrinsics, rectification maps, Q matrix).
+- **Read the RMS output:** `< 0.5` good · `0.5–1.0` usable · `> 1.0` re-shoot.
+  It also prints the recovered baseline — it should be near your measured ~9.6 cm.
+
+If calibration looks off, find the bad pair(s) before re-shooting everything:
+
+```bash
+python3 diagnose_pairs.py   # flags pairs with inconsistent L/R corner ordering
+python3 draw_corners.py     # visually annotates corner-0 and ordering on sample pairs
+```
+
+### Stage 3 — verify rectification
+
+```bash
+python3 rectify_check.py
+```
+
+- Captures a **fresh** pair, applies the maps, and writes side-by-side +
+  red/green overlay images with horizontal reference lines.
+- Correct rectification = the same physical feature sits on the **same row** in
+  both images.
+
+Quantify it (no eyeballing):
+
+```bash
+python3 measure_vertical_offset.py   # ORB + RANSAC; mean vertical offset should be ~0 px
+```
+
+### Stage 4 — measure depth
+
+```bash
+python3 disparity_test.py <known_distance_cm>
+# e.g. place a textured object at a measured 80 cm:
+python3 disparity_test.py 80
+```
+
+- Computes a StereoBM disparity map, converts to metric depth via the Q matrix,
+  and reports the estimated distance at the frame centre (plus error vs the known
+  distance you passed).
+- **Usable range with this ~9.6 cm baseline: ~0.3–2 m.** Use a **textured**
+  object (not a blank wall or the chessboard — repetitive/blank surfaces give
+  garbage disparity).
+
+Tune without re-capturing:
+
+```bash
+python3 stereobm_sweep.py       # sweep StereoBM params over the last captured pair
+python3 reanalyze_depth.py 80   # re-measure the last pair over several candidate ROIs
+```
+
+---
+
+## 4. Folder layout
+
+```
+Hardware/
+├── README.md                    <- this file (setup + run)
+├── PRINCIPLES.md                <- theory, tools, methods, diagrams
+├── PROJECT_EXPLAINED.md         <- full detailed walkthrough
+├── pipeline/                    <- the 4 core stages, run in order
+│   ├── capture_calibration_pairs.py   (Stage 1)
+│   ├── run_stereo_calibration.py      (Stage 2)
+│   ├── rectify_check.py               (Stage 3)
+│   └── disparity_test.py              (Stage 4)
+├── diagnostics/                 <- exploratory + verification tools
+│   ├── lr_identify.py                 (which camera is which)
+│   ├── dual_capture_test.py           (fps / inter-camera skew)
+│   ├── threaded_capture_test.py       (threaded capture experiment)
+│   ├── solo_capture_test.py           (single-camera fps baseline)
+│   ├── diagnose_pairs.py              (flag bad calibration pairs)
+│   ├── draw_corners.py                (visualise corner detection)
+│   ├── measure_vertical_offset.py     (quantify rectification quality)
+│   ├── stereobm_sweep.py              (StereoBM parameter sweep)
+│   ├── reanalyze_depth.py             (re-measure depth over ROIs)
+│   └── run_test.sh                    (capture test + memory logging)
+└── docs/
+    └── session_log_summary.txt        (Pi diagnostics findings, 2026-08-19)
+```
+
+> **Runtime artifacts** (not stored in git): `calib_pairs/`,
+> `stereo_calibration.npz`, and the various `*.png` output images all live on the
+> Pi and are produced by the scripts as you run them.
+
+---
+
+## 5. Quick troubleshooting
+
+| Symptom | Likely cause / fix |
+|---------|--------------------|
+| `failed to open <dev>` | Wrong device path, or camera on a different port — re-run `lr_identify.py`. |
+| First frame stalls ~300–400 ms | Known one-time USB stream-negotiation reset. All scripts discard the first 10 warmup frames to absorb it. |
+| Calibration RMS huge / baseline absurd (e.g. 88 cm) | A bad pair with flipped corner order, or too few pairs. Run `diagnose_pairs.py`, drop suspects, re-shoot. |
+| Depth "No valid samples" | Object untextured, out of the 0.3–2 m range, or not centred. Use a textured target; try `reanalyze_depth.py`. |
+| Low fps (~8–14) | Known, not yet root-caused (see `docs/session_log_summary.txt`). Irrelevant for static calibration; revisit for real-time depth. |
