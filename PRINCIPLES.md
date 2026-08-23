@@ -263,6 +263,35 @@ Profiled on the Pi (424 MB total RAM), each stage run in isolation. Peak RSS:
 **Stage totals:** calibration **134.1 MB** (121.8 MB with `--low-mem`),
 depth **~103 MB**, depth + WLS **113.4 MB**.
 
+### Where the time goes
+
+Two costs that are easy to confuse — one is paid **once**, the other **per frame**.
+
+**Depth estimation, per frame** (352×288, 4 threads):
+
+| Phase | Time |
+|---|---:|
+| Rectify (2× `remap`) | 12.9 ms |
+| Grayscale (2×) | 1.5 ms |
+| **StereoBM compute** | **52.8 ms** ← dominant |
+| Disparity → depth | 15.6 ms |
+| ROI median | 0.7 ms |
+| **Total** | **83.5 ms → 12.0 fps** |
+| With `--wls` | 213.0 ms → 4.7 fps |
+
+**Startup, paid once per process: `import cv2` alone takes 5.8 s.** A one-shot
+`disparity_test.py` run is therefore ~6.5 s camera-free (~7–8 s with capture) —
+of which the depth math is 83 ms, about 1% of the run. Depth estimation is not
+slow; *process startup* is. A continuous loop pays the 5.8 s once and then holds
+12 fps.
+
+That 12 fps sits inside the **8–14 fps the cameras themselves deliver**, so in a
+live pipeline capture and compute are roughly balanced — overlap them on separate
+threads rather than assuming either one is the bottleneck.
+
+**Calibration is the slow stage at ~91 s, but it runs once**, offline, with no
+camera. It is not part of measuring depth.
+
 ### The thread-count trade-off
 
 `cv2.setNumThreads(1)` shrinks the detection scratch buffer, but it is **not**

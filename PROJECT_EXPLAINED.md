@@ -406,6 +406,31 @@ flowchart TD
   of calibration quality.
 - **`--equalize` flag.** A diagnostic that histogram-equalizes both images to test
   whether an L/R brightness mismatch is suppressing matches.
+- **`--reuse` flag.** Re-runs the whole depth path on the last saved rectified
+  pair instead of capturing — so parameters can be compared with no camera and no
+  scene changing underneath you.
+
+**How long a depth measurement takes** (measured on the Pi, 352×288, 4 threads):
+
+| Phase | Time |
+|---|---:|
+| Rectify (2× `remap`) | 12.9 ms |
+| Grayscale (2×) | 1.5 ms |
+| **StereoBM compute** | **52.8 ms** ← dominant |
+| Disparity → depth | 15.6 ms |
+| ROI median | 0.7 ms |
+| **Total per frame** | **83.5 ms → 12.0 fps** |
+| With `--wls` | 213.0 ms → 4.7 fps |
+
+Running the *script* once takes ~6.5 s camera-free (~7–8 s with capture) — but
+**5.8 s of that is `import cv2`**, paid once per process. The depth math is ~1% of
+a one-shot run. So depth estimation is fast; process startup is what you feel. A
+continuous loop pays the import once and then sustains 12 fps, which sits inside
+the 8–14 fps the cameras deliver — meaning capture and compute are roughly
+balanced and want to be overlapped on separate threads.
+
+Do not confuse this with **calibration (~91 s)**: that is a one-time, offline,
+camera-free setup step, not part of measuring depth.
 
 **Companion tuning tools** (in `diagnostics/`, so you don't re-capture each time):
 
