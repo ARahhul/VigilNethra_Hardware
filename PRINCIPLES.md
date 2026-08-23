@@ -73,8 +73,11 @@ They form the evidence trail behind the pipeline's fixed constants.
 | **`calibrateCamera`** | calibrate | Per-camera intrinsics (focal length, principal point) + distortion. |
 | **`stereoCalibrate`** (`CALIB_FIX_INTRINSIC`) | calibrate | Recovers the rotation **R** and translation **T** between the two cameras. |
 | **`stereoRectify` + `initUndistortRectifyMap`** | calibrate | Builds the remap tables that row-align the two images. |
-| **`StereoBM`** | depth | Fast block-matching disparity (chosen over slower SGBM for this CPU). |
-| **`reprojectImageTo3D`** + **Q matrix** | depth | Converts disparity → metric 3-D coordinates. |
+| **`StereoBM`** + post-filters | depth | Fast block-matching disparity (chosen over slower SGBM for this CPU), with uniqueness / speckle / left-right-consistency filtering. |
+| **`ximgproc` WLS filter** (opt-in) | depth | Edge-aware disparity refinement; biggest quality lever without new hardware (+7 MB RAM). |
+| **Q-matrix coefficients** | depth | Converts disparity → metric depth directly, without allocating a full point cloud. |
+| **Per-view outlier rejection** | calibrate | Drops the worst-fitting calibration pose while it improves stereo RMS — measured 1.42 → 0.46. |
+| **`cv2.setNumThreads(1)`** | calibrate, depth | −12 MB peak RSS with no detection or accuracy loss (measured). |
 | **ORB + BFMatcher + RANSAC** | rectification check | Independent feature-based verification that rows are aligned. |
 | **`equalizeHist`** | depth (optional) | Diagnostic for L/R brightness mismatch suppressing matches. |
 | **Warmup-frame discard** | all capture | Absorbs a one-time ~300–400 ms USB stream-negotiation stall. |
@@ -206,7 +209,21 @@ and `docs/session_log_summary.txt`; the essentials:
    Block matching needs local texture. Blank walls and the (repetitive) chessboard
    produce garbage disparity for reasons unrelated to calibration quality.
 
-7. **Independent rectification check.**
+7. **Per-view outlier rejection over re-shooting.**
+   Calibration fits all views jointly, so one bad pose degrades the model for
+   every other view. Rather than re-capturing, the calibrator scores each view by
+   its own reprojection error and drops the worst while that improves stereo RMS.
+   Measured on the existing 30-pair set: dropping **one** view took stereo RMS
+   **1.4248 → 0.4587**, baseline steady at 9.72 cm. It stops at the first
+   non-improving step, since fewer views means a less-constrained distortion model.
+
+8. **StereoBM post-filters are on by default.**
+   Plain block matching accepts ambiguous matches and emits isolated speckle,
+   which leaks straight into the depth median. Uniqueness ratio, speckle
+   rejection, and a left–right consistency check cost no measurable RAM. `--raw`
+   disables them for comparison.
+
+9. **Independent rectification check.**
    Rather than trusting the calibration RMS alone, `measure_vertical_offset.py`
    verifies alignment a *different* way (ORB features + RANSAC), because a
    repetitive chessboard causes many false matches that RANSAC must reject.
@@ -227,3 +244,39 @@ flowchart LR
 
 The takeaway: with a small baseline, **precision is a function of distance**. This
 rig is deliberately scoped to the range where it can be honest.
+
+---
+
+## 9. Measured resource profile
+
+Profiled on the Pi (424 MB total RAM), each stage run in isolation. Peak RSS:
+
+| Component | RAM | Note |
+|---|---:|---|
+| Python interpreter | 8.4 MB | floor |
+| NumPy | 9.3 MB | |
+| **`import cv2`** | **72.7 MB** | pulls in Qt5, GStreamer, ffmpeg, X11 — none used headless |
+| First `findChessboardCornersSB` call | ~30 MB | one-time scratch; **does not scale with image count** |
+| Entire calibration solve | **~0 MB** | 30 views of corner data is 39 KB |
+
+**Stage totals:** calibration **121.8 MB** (was 134.1 MB), depth **~107 MB**,
+depth + WLS **113.4 MB**.
+
+Two consequences worth knowing:
+
+- **Capturing more calibration pairs is free.** The SB allocation is first-call
+  only, so 30 or 100 pairs cost the same peak RAM.
+- **RAM is not a constraint on this rig** — peak 122 MB against 424 MB total,
+  with ~300 MB free and swap untouched. `setNumThreads(1)` is taken because it is
+  free, not because there is pressure.
+
+Ruled out by measurement: `MALLOC_ARENA_MAX` tuning (0 MB effect), streaming
+frames and skipping the point cloud (<1 MB), lower resolution or fewer views
+(~0 MB — the data is 39 KB). The classic corner detector would save 28.6 MB but
+is not worth the accuracy risk. The one large untapped lever is a **headless
+OpenCV build**, which would target that 72.7 MB import.
+
+> **Tip:** calibration is the heaviest stage *and needs no camera* — only
+> `calib_pairs/`. It can be run on a desktop and the resulting
+> `stereo_calibration.npz` copied to the Pi, which then never exceeds the
+> ~107 MB depth stage.

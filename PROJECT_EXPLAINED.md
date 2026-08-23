@@ -210,24 +210,33 @@ the project.
 
 ```mermaid
 flowchart TD
-    A["Find L/R pairs in calib_pairs/"] --> B["For each pair:<br/>findChessboardCornersSB + cornerSubPix<br/>build object points (3-D board coords)"]
+    A["Find L/R pairs in calib_pairs/"] --> B["For each pair (streamed):<br/>findChessboardCornersSB<br/>build object points (3-D board coords)"]
     B --> C["calibrateCamera (LEFT)<br/>-> mtxL, distL"]
     B --> D["calibrateCamera (RIGHT)<br/>-> mtxR, distR"]
-    C --> E["stereoCalibrate (CALIB_FIX_INTRINSIC)<br/>-> R, T, E, F"]
+    C --> E["stereoCalibrate (CALIB_FIX_INTRINSIC)<br/>-> stereo RMS"]
     D --> E
-    E --> F["stereoRectify<br/>-> RL, RR, PL, PR, Q"]
+    E --> R{"Score every view.<br/>Does dropping the worst<br/>improve stereo RMS?"}
+    R -->|Yes| DROP["drop worst view"]
+    DROP --> C
+    R -->|No| F["stereoRectify<br/>-> RL, RR, PL, PR, Q"]
     F --> G["initUndistortRectifyMap x2<br/>-> Left_Map1/2, Right_Map1/2"]
     G --> H["np.savez -> stereo_calibration.npz"]
     style H fill:#e76f51,color:#fff
+    style R fill:#e9c46a,color:#000
 ```
 
 **Step by step:**
 
-1. **Build correspondences.** For every pair, detect the 48 corners in both images
-   and refine them to sub-pixel precision with `cornerSubPix`. Build the matching
-   `objp` array — the corners' *known* 3-D positions on the flat board, in metres
-   (`8×6` grid × `0.02667 m`). Pairs where detection fails or the corner count is
-   wrong are **skipped and reported**.
+1. **Build correspondences.** For every pair, detect the 48 corners in both images.
+   Build the matching `objp` array — the corners' *known* 3-D positions on the flat
+   board, in metres (`8×6` grid × `0.02667 m`). Pairs where detection fails or the
+   corner count is wrong are **skipped and reported**.
+
+   Images are read **one pair at a time** and released immediately; only the ~39 KB
+   of corner arrays is retained, so image count never affects peak RAM. Note there
+   is **no `cornerSubPix` pass** — `findChessboardCornersSB` already returns
+   sub-pixel corners, and re-refining them with the classic detector can *degrade*
+   SB output.
 
 2. **Per-camera calibration** (`calibrateCamera`, twice). Solves each camera's
    **intrinsics** — focal length, principal point (the camera matrix `mtx`) — and
@@ -251,6 +260,34 @@ flowchart TD
    frame with a single cheap `cv2.remap`.
 
 Everything is saved into **`stereo_calibration.npz`**.
+
+**6. Per-view outlier rejection** (the step that made the biggest difference).
+
+Calibration fits **all views jointly**, so a single bad pose — motion blur, a
+grazing angle, a corner-ordering flip that slipped past capture — pulls the fitted
+model away from the truth *for every other view*. The original code fed all pairs
+in unconditionally.
+
+Instead, the calibrator now scores each view by its own reprojection error
+(`cv2.projectPoints` vs the detected corners), drops the single worst, re-calibrates,
+and repeats — **stopping at the first step that doesn't meaningfully improve stereo
+RMS**. Dropping views isn't free (fewer views = a less-constrained distortion model),
+so it prunes conservatively rather than greedily.
+
+Measured on this rig's existing 30-pair set — no re-capture needed:
+
+| | Before | After |
+|---|---:|---:|
+| Stereo RMS | 1.4248 | **0.4587** |
+| Left RMS | 0.8285 | **0.3678** |
+| Right RMS | 1.1048 | **0.3393** |
+| Baseline | 9.73 cm | 9.72 cm |
+| Views used | 30 | 29 (dropped view 1) |
+| Peak RAM | 134.1 MB | **121.8 MB** |
+
+That crossed the calibration from "**> 1.0 means re-shoot**" into "**< 0.5 is good**"
+by discarding *one* photo. Use `--no-reject` to restore the old all-views behaviour,
+and `--rational` for the 8-coefficient distortion model.
 
 **Reading the output — the built-in sanity checks:**
 
@@ -320,10 +357,13 @@ against a known ground-truth distance.
 flowchart TD
     A["Capture fresh pair + warmup"] --> B["Remap both -> rectified L/R"]
     B --> C["Grayscale both"]
-    C --> D["StereoBM.compute -> raw disparity (int16, 1/16 px)"]
-    D --> E["disp = raw / 16.0"]
-    E --> F["reprojectImageTo3D(disp, Q) -> 3-D points (metres)"]
-    F --> G["depth = |Z|"]
+    C --> D["StereoBM.compute (+ post-filters)<br/>-> raw disparity (int16, 1/16 px)"]
+    D --> W{"--wls ?"}
+    W -->|Yes| WF["right matcher + WLS<br/>edge-aware filter"]
+    W -->|No| E
+    WF --> E["disp = raw / 16.0"]
+    E --> F["depth = Q[2,3] / (Q[3,2]·disp + Q[3,3])"]
+    F --> G["depth = |Z|, zero where disp <= 0"]
     G --> H["Sample centre ROI (15% of frame)<br/>reject depth <=0 or >10 m"]
     H --> I["median depth = estimated distance"]
     I --> J{"known distance given?"}
@@ -336,14 +376,27 @@ flowchart TD
 
 - **StereoBM, not SGBM.** SGBM is more accurate but too slow on this CPU. StereoBM
   is fast block matching — adequate for 0.3–2 m.
-- **`numDisparities = 96`** (must be divisible by 16), **`blockSize = 15`** (odd).
-  The `--tuned` flag switches to blockSize 9 with `textureThreshold=0`,
-  `uniquenessRatio=5`, `preFilterCap=63` — values found by `stereobm_sweep.py`.
+- **`numDisparities = 96`** (must be divisible by 16), **`blockSize = 9`** (odd) —
+  the value `stereobm_sweep.py` found best. `--wide` restores blockSize 15.
+- **Post-filters are on by default.** Plain block matching accepts ambiguous
+  matches and emits isolated speckle, which leaks straight into the depth median.
+  Four cheap filters fix that at no measurable RAM cost:
+  `uniquenessRatio=10` (reject matches not clearly better than the runner-up),
+  `speckleWindowSize=100`/`speckleRange=32` (remove isolated disparity islands),
+  `disp12MaxDiff=1` (left–right consistency check), and `textureThreshold=10`
+  (reject unmatchable flat regions). `--raw` disables them for comparison.
+- **`--wls` (opt-in).** opencv-contrib's `ximgproc` edge-aware filter, driven by a
+  left+right matcher pair, fills holes and smooths disparity while preserving
+  object edges — the biggest quality lever available without changing hardware.
+  Costs ~7 MB peak RAM and roughly doubles compute, hence opt-in.
 - **Disparity units.** StereoBM returns `int16` in **1/16-pixel** units, so the
   code divides by 16 to get real pixel disparity.
-- **Depth via `Q`.** `reprojectImageTo3D` uses the Q matrix to turn each pixel's
-  disparity into metric `(X, Y, Z)`. Depth is `|Z|` (the sign depends on T's sign
-  convention; magnitude is what's physical).
+- **Depth via `Q`, without the point cloud.** Depth comes straight from the Q
+  coefficients: `Z = Q[2,3] / (Q[3,2]·disp + Q[3,3])`. This is algebraically
+  identical to reading `reprojectImageTo3D`'s Z channel, but avoids allocating a
+  full `H×W×3` float32 point cloud just to discard two thirds of it. Depth is `|Z|`
+  (the sign depends on T's sign convention; magnitude is what's physical), and
+  invalid pixels are zeroed rather than left as `inf`/`nan`.
 - **Robust ROI sampling.** Rather than trusting a single centre pixel, it takes the
   **median** over a centre 15% ROI and rejects non-physical values (`≤0` or `>10 m`)
   that near-zero disparity can produce at edges.
