@@ -77,7 +77,8 @@ They form the evidence trail behind the pipeline's fixed constants.
 | **`ximgproc` WLS filter** (opt-in) | depth | Edge-aware disparity refinement; biggest quality lever without new hardware (+7 MB RAM). |
 | **Q-matrix coefficients** | depth | Converts disparity → metric depth directly, without allocating a full point cloud. |
 | **Per-view outlier rejection** | calibrate | Drops the worst-fitting calibration pose while it improves stereo RMS — measured 1.42 → 0.46. |
-| **`cv2.setNumThreads(1)`** | calibrate, depth | −12 MB peak RSS with no detection or accuracy loss (measured). |
+| **`cv2.setNumThreads(1)`** | calibrate (`--low-mem`, opt-in) | −12 MB peak RSS, but 2.6× slower detection — off by default (measured). |
+| **`stereo_params.py`** | depth + its diagnostics | Single source of truth for matcher settings, so tuning tools cannot drift from the pipeline. |
 | **ORB + BFMatcher + RANSAC** | rectification check | Independent feature-based verification that rows are aligned. |
 | **`equalizeHist`** | depth (optional) | Diagnostic for L/R brightness mismatch suppressing matches. |
 | **Warmup-frame discard** | all capture | Absorbs a one-time ~300–400 ms USB stream-negotiation stall. |
@@ -259,16 +260,32 @@ Profiled on the Pi (424 MB total RAM), each stage run in isolation. Peak RSS:
 | First `findChessboardCornersSB` call | ~30 MB | one-time scratch; **does not scale with image count** |
 | Entire calibration solve | **~0 MB** | 30 views of corner data is 39 KB |
 
-**Stage totals:** calibration **121.8 MB** (was 134.1 MB), depth **~107 MB**,
-depth + WLS **113.4 MB**.
+**Stage totals:** calibration **134.1 MB** (121.8 MB with `--low-mem`),
+depth **~103 MB**, depth + WLS **113.4 MB**.
 
-Two consequences worth knowing:
+### The thread-count trade-off
+
+`cv2.setNumThreads(1)` shrinks the detection scratch buffer, but it is **not**
+a free win — measured both sides:
+
+| Stage | 4 threads | 1 thread | Verdict |
+|---|---|---|---|
+| Chessboard detection | 417 ms/frame, 135.0 MB | 1089 ms/frame, 122.4 MB | −12 MB for **2.6× slower** |
+| StereoBM compute | 54.2 ms/frame (18.4 fps), 103.4 MB | 175.6 ms/frame (5.7 fps), 103.4 MB | **3.2× slower, saves nothing** |
+
+So it is **opt-in via `--low-mem` on calibration only**, and deliberately absent
+from the depth stage, where it would cost 3.2× speed for zero memory benefit —
+the savings come from `findChessboardCornersSB`'s buffers, which the depth path
+never allocates. Live capture keeps all threads too: detection speed is the
+interaction cost while you hold the board.
+
+Two more consequences worth knowing:
 
 - **Capturing more calibration pairs is free.** The SB allocation is first-call
   only, so 30 or 100 pairs cost the same peak RAM.
-- **RAM is not a constraint on this rig** — peak 122 MB against 424 MB total,
-  with ~300 MB free and swap untouched. `setNumThreads(1)` is taken because it is
-  free, not because there is pressure.
+- **RAM is not a constraint on this rig** — peak 134 MB against 424 MB total,
+  with ~300 MB free and swap untouched. That is precisely why `--low-mem`
+  defaults off: there is no pressure to trade speed for.
 
 Ruled out by measurement: `MALLOC_ARENA_MAX` tuning (0 MB effect), streaming
 frames and skipping the point cloud (<1 MB), lower resolution or fewer views

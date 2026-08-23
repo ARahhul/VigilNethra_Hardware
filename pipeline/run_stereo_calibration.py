@@ -9,7 +9,18 @@ Calibrate.py, with these changes:
      instead of the current directory.
   4. Per-view outlier rejection (see below) -- measured stereo RMS 1.4248 ->
      0.4587 on the existing 30-pair set, by dropping ONE bad pose.
-  5. Single-threaded OpenCV + streaming corner detection to cut peak RAM.
+  5. Streaming corner detection (one pair in memory at a time) and an
+     opt-in --low-mem switch; see the memory notes below.
+
+COST OF THE ACCURACY WIN
+    Outlier rejection re-runs the solve once per candidate drop, so it is
+    not free in wall-clock time. Measured end to end on the 30-pair set:
+    ~74s before, ~90s now (roughly +20%) for stereo RMS 1.4248 -> 0.4587.
+    Use --no-reject to get the old speed and the old accuracy back.
+
+    The one-off `--rational` comparison is much slower again (it doubles the
+    whole search), which is why it is a flag rather than an automatic
+    both-models comparison.
 
 WHY OUTLIER REJECTION MATTERS HERE
     The original version fed all captured pairs to the solver unconditionally.
@@ -26,19 +37,26 @@ WHY OUTLIER REJECTION MATTERS HERE
     not free (fewer views = less constrained distortion model), which is why
     it stops at the first non-improving step rather than greedily pruning.
 
-MEMORY NOTES (measured on the Pi: 424MB total, peak 134MB -> 122MB)
+MEMORY NOTES (measured on the Pi, 424MB total)
     Profiling showed the calibration SOLVE costs ~0MB -- the retained corner
     data for 30 views is ~39KB. Peak RAM is entirely (a) the cv2+numpy import
     (~91MB, fixed) and (b) a one-time ~30MB scratch allocation inside the
-    first findChessboardCornersSB call. cv2.setNumThreads(1) shrinks that
-    scratch by ~12MB with no detection loss (verified 10/10 boards detected),
-    which is why it is set below. Images are also read one pair at a time and
-    released immediately, so frame count never affects peak RAM.
+    first findChessboardCornersSB call, which does NOT grow with image count.
+    Images are read one pair at a time and released immediately, so capturing
+    more pairs costs no extra RAM.
+
+    --low-mem sets cv2.setNumThreads(1), which shrinks that scratch buffer:
+    peak 134.1MB -> 121.8MB with no detection loss (verified 10/10 boards).
+    It is OFF by default because it is a bad trade here: single-threaded
+    corner detection measured 1088.6ms/frame vs 417.0ms on 4 threads (2.6x
+    slower), and 122MB vs 134MB of 424MB total is not a meaningful saving
+    when ~300MB is free. Turn it on only under real memory pressure.
 
 Run on the Pi, after capture_calibration_pairs.py has produced pairs:
     python3 run_stereo_calibration.py
     python3 run_stereo_calibration.py --rational   # 8-coeff distortion model
     python3 run_stereo_calibration.py --no-reject  # old behaviour, keep all views
+    python3 run_stereo_calibration.py --low-mem    # -12MB, 2.6x slower detection
     python3 run_stereo_calibration.py --dry-run    # don't overwrite the .npz
 
 Outputs stereo_calibration.npz with the same key schema as the reference
@@ -54,8 +72,10 @@ import sys
 import cv2
 import numpy as np
 
-# Single-threaded: -11.9MB peak RSS, no detection loss (measured).
-cv2.setNumThreads(1)
+if "--low-mem" in sys.argv:
+    # -12MB peak RSS, but 2.6x slower corner detection (measured). See the
+    # memory notes above -- opt-in, not a default.
+    cv2.setNumThreads(1)
 
 # --- confirmed board parameters (must match capture script) ---
 BOARD_COLS = 8
@@ -68,9 +88,17 @@ MIN_PAIRS_FOR_WARNING = 15  # below this, warn -- calibration may be unstable
 MIN_PAIRS_FLOOR = 12        # never let outlier rejection drop below this
 MIN_IMPROVE = 0.01          # stop dropping once stereo RMS gains < this per step
 
-# Tighter than the reference repo's (30, 1e-3): the solve is effectively free
-# in both time and memory at this scale, so there is no reason to stop early.
-CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6)
+# Kept at the reference repo's (30, 1e-3) after measuring the alternative.
+# Tightening to (100, 1e-6) was tried and REVERTED: on this 30-view set the
+# solve went 20.5s -> 83.2s while stereo RMS moved 1.0766 -> 1.0778, i.e. 4x
+# the time for a marginally *worse* answer. The solver has already converged
+# at these settings; the remaining error is data quality, not iteration count,
+# which is what the outlier rejection below actually addresses.
+#
+# This matters more than it looks: outlier rejection runs the solve several
+# times, so any per-solve cost is multiplied. The solve is cheap in MEMORY
+# (~0MB) but decidedly not in TIME -- do not conflate the two.
+CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3)
 CORNER_FLAGS = cv2.CALIB_CB_ACCURACY
 
 
@@ -223,7 +251,7 @@ def main():
 
     model = "rational (8-coeff)" if cal_flags else "plain (5-coeff)"
     print(f"\nCalibrating [model: {model}, outlier rejection: "
-          f"{'on' if reject else 'off'}]...")
+          f"{'on' if reject else 'off'}, threads: {cv2.getNumThreads()}]...")
     ids, objpoints, imgL, imgR, retL, retR, retS, L, R = reject_outliers(
         ids, objpoints, imgL, imgR, img_shape, cal_flags, reject)
 

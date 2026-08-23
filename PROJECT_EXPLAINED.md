@@ -410,7 +410,9 @@ flowchart TD
 **Companion tuning tools** (in `diagnostics/`, so you don't re-capture each time):
 
 - `stereobm_sweep.py` — runs several StereoBM parameter sets over the *last captured*
-  rectified pair and reports valid-disparity coverage for each.
+  rectified pair and reports coverage **plus depth spread (std)** in a centred
+  ROI. Scoring by coverage alone rewards the wrong answer — disabling the
+  filters maximises "valid" pixels by accepting mismatches — so read the std.
 - `reanalyze_depth.py <known_cm>` — re-measures the last pair across several
   candidate ROIs (centre, upper band, quadrants…) to find a clean patch of pure
   object surface, instead of assuming dead-centre is safe.
