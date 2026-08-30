@@ -77,15 +77,15 @@ def start_picam_recording(video_path, width, height):
     return picam2
 
 
-def estimate_depth_cm(gray_l, gray_r, stereo, Q):
-    """Median depth (cm) in the centered ROI, or None if nothing usable."""
+def estimate_depth_m(gray_l, gray_r, stereo, Q):
+    """Median depth (metres) in the centered ROI, or None if nothing usable."""
     disp = sp.compute_disparity(gray_l, gray_r, stereo=stereo)
     depth_m = sp.depth_from_disparity(disp, Q)
     roi_depth = sp.sample_roi_depth(depth_m, disp, *sp.centered_roi(SAMPLE_FRAC))
     valid_pct = (disp > 0).mean() * 100
     if len(roi_depth) == 0:
         return None, valid_pct
-    return float(np.median(roi_depth) * 100), valid_pct
+    return float(np.median(roi_depth)), valid_pct
 
 
 def main():
@@ -131,7 +131,7 @@ def main():
     try:
         with open(args.log, "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["epoch_time", "elapsed_s", "depth_cm", "depth_valid_pct",
+            writer.writerow(["epoch_time", "elapsed_s", "depth_m", "depth_valid_pct",
                               "ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps"])
             print(f"Logging depth+IMU to {args.log} at ~{args.rate}Hz for {args.seconds}s")
 
@@ -153,12 +153,12 @@ def main():
                 gray_l = cv2.cvtColor(rect_l, cv2.COLOR_BGR2GRAY)
                 gray_r = cv2.cvtColor(rect_r, cv2.COLOR_BGR2GRAY)
 
-                depth_cm, valid_pct = estimate_depth_cm(gray_l, gray_r, stereo, Q)
+                depth_m, valid_pct = estimate_depth_m(gray_l, gray_r, stereo, Q)
                 ax, ay, az, gx, gy, gz = imu.read()
                 ts = sync_clock.now()
 
                 writer.writerow([f"{ts:.6f}", f"{sync_clock.elapsed(session):.6f}",
-                                  "" if depth_cm is None else f"{depth_cm:.1f}",
+                                  "" if depth_m is None else f"{depth_m:.3f}",
                                   f"{valid_pct:.1f}", ax, ay, az, gx, gy, gz])
                 rows_written += 1
 

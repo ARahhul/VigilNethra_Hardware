@@ -114,13 +114,14 @@ python3 record_session.py --seconds 60 --rate 8 \
     --log depth_imu_log.csv --video session_clip.h264
 ```
 
-- `depth_imu_log.csv` columns: `epoch_time, elapsed_s, depth_cm,
-  depth_valid_pct, ax_g, ay_g, az_g, gx_dps, gy_dps, gz_dps`. `depth_cm` is
+- `depth_imu_log.csv` columns: `epoch_time, elapsed_s, depth_m,
+  depth_valid_pct, ax_g, ay_g, az_g, gx_dps, gy_dps, gz_dps`. `depth_m` is
   blank on a row where the centered ROI had no usable disparity (out of
-  range / untextured) — see `pipeline/disparity_test.py`'s notes.
+  range / untextured / a covered lens) — see `pipeline/disparity_test.py`'s
+  notes.
 - `session_clip.h264` is Pi Camera footage only, recorded in parallel — the
   2 USB webcams stay the stereo pair and are never written to disk here
-  (only used to compute `depth_cm` in memory, frame by frame).
+  (only used to compute `depth_m` in memory, frame by frame).
 - Loop rate is bounded by StereoBM compute time (~18fps ceiling on this CPU,
   see `pipeline/disparity_test.py`); `--rate` above that just runs as fast
   as the matcher allows.
