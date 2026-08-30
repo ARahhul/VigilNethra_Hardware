@@ -101,26 +101,35 @@ python3 stereobm_sweep.py       # sweep StereoBM params over the last captured p
 python3 reanalyze_depth.py 80   # re-measure the last pair over several candidate ROIs
 ```
 
-### Stage 5 (optional) — MPU-6500 IMU + Pi Camera recording, synced
+### Stage 5 (optional) — synced depth + IMU recording, with video kept separate
 
-Independent of the stereo pair: an MPU-6500 IMU (I2C) and a Pi Camera Module
-(CSI) that record their own logs, timestamped against one shared clock so
-they can be merged with each other (or with the webcam captures) afterwards.
+`record_session.py` is the deliverable-shaped version of this: it drives the
+stereo pair (Stage 4's depth pipeline) and the MPU-6500 IMU together, on one
+shared clock, and produces exactly two outputs — a video file with no log
+data mixed into it, and one CSV with a depth+IMU row per sample.
 
 ```bash
-python3 sync_clock.py --start                                  # once, before any sensor
-python3 mpu6500.py --rate 50 --out imu_log.csv &
-python3 picam_record.py --seconds 30 --out clip.h264 --log picam_frame_log.csv
+python3 sync_clock.py --start
+python3 record_session.py --seconds 60 --rate 8 \
+    --log depth_imu_log.csv --video session_clip.h264
 ```
 
+- `depth_imu_log.csv` columns: `epoch_time, elapsed_s, depth_cm,
+  depth_valid_pct, ax_g, ay_g, az_g, gx_dps, gy_dps, gz_dps`. `depth_cm` is
+  blank on a row where the centered ROI had no usable disparity (out of
+  range / untextured) — see `pipeline/disparity_test.py`'s notes.
+- `session_clip.h264` is Pi Camera footage only, recorded in parallel — the
+  2 USB webcams stay the stereo pair and are never written to disk here
+  (only used to compute `depth_cm` in memory, frame by frame).
+- Loop rate is bounded by StereoBM compute time (~18fps ceiling on this CPU,
+  see `pipeline/disparity_test.py`); `--rate` above that just runs as fast
+  as the matcher allows.
 - `sync_clock.py --start` writes `~/vie_session.json` (session id + start
-  epoch). Every logger attaches to it automatically if it already exists.
-- Both `imu_log.csv` and `picam_frame_log.csv` carry an `epoch_time` and an
-  `elapsed_s` column measured from the same session start — join on either
-  to align an IMU sample with the video frame captured at the same instant.
-- The Pi Camera is **not** part of the stereo pair; the 2 USB webcams stay
-  LEFT/RIGHT as above. See `sensors/mpu6500.py` and `sensors/picam_record.py`
-  docstrings for wiring and register-level detail.
+  epoch) — every logger attaches to it automatically if it already exists.
+
+For sync verification (not everyday use) — logging the IMU or the Pi Camera
+frame-by-frame on their own, to prove the shared clock lines samples up
+across processes — see `sensors/mpu6500.py` and `sensors/picam_record.py`.
 
 ---
 
@@ -252,6 +261,7 @@ Hardware/
 │   └── run_test.sh                    (capture test + memory logging)
 ├── sensors/                      <- MPU-6500 + Pi Camera, independent of the stereo pair
 │   ├── sync_clock.py                  (shared wall-clock session, everything stamps off this)
+│   ├── record_session.py              (Stage 5: depth+IMU log + separate video file)
 │   ├── mpu6500.py                     (I2C IMU driver + CSV logger)
 │   └── picam_record.py                (CSI camera recorder + per-frame timestamp log)
 └── docs/
