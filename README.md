@@ -101,6 +101,27 @@ python3 stereobm_sweep.py       # sweep StereoBM params over the last captured p
 python3 reanalyze_depth.py 80   # re-measure the last pair over several candidate ROIs
 ```
 
+### Stage 5 (optional) — MPU-6500 IMU + Pi Camera recording, synced
+
+Independent of the stereo pair: an MPU-6500 IMU (I2C) and a Pi Camera Module
+(CSI) that record their own logs, timestamped against one shared clock so
+they can be merged with each other (or with the webcam captures) afterwards.
+
+```bash
+python3 sync_clock.py --start                                  # once, before any sensor
+python3 mpu6500.py --rate 50 --out imu_log.csv &
+python3 picam_record.py --seconds 30 --out clip.h264 --log picam_frame_log.csv
+```
+
+- `sync_clock.py --start` writes `~/vie_session.json` (session id + start
+  epoch). Every logger attaches to it automatically if it already exists.
+- Both `imu_log.csv` and `picam_frame_log.csv` carry an `epoch_time` and an
+  `elapsed_s` column measured from the same session start — join on either
+  to align an IMU sample with the video frame captured at the same instant.
+- The Pi Camera is **not** part of the stereo pair; the 2 USB webcams stay
+  LEFT/RIGHT as above. See `sensors/mpu6500.py` and `sensors/picam_record.py`
+  docstrings for wiring and register-level detail.
+
 ---
 
 ## 1. Hardware
@@ -141,6 +162,13 @@ sudo apt install -y python3 python3-pip python3-opencv v4l-utils
 `v4l-utils` gives you `v4l2-ctl` for inspecting what resolutions/formats the
 cameras actually support.
 
+For the optional MPU-6500 / Pi Camera stage (`sensors/`), also install:
+
+```bash
+sudo apt install -y python3-smbus2 python3-picamera2 rpicam-apps i2c-tools
+sudo raspi-config nonint do_i2c 0   # enable I2C, then reboot once
+```
+
 ### 2.2 Python packages
 
 OpenCV and NumPy are the only two dependencies. If you prefer pip over the apt
@@ -169,7 +197,7 @@ into the home directory (they expect to run from a directory that also contains
 `calib_pairs/` and `stereo_calibration.npz`):
 
 ```bash
-scp pipeline/*.py diagnostics/*.py diagnostics/*.sh vie@<pi-ip>:~/
+scp pipeline/*.py diagnostics/*.py diagnostics/*.sh sensors/*.py vie@<pi-ip>:~/
 ```
 
 ---
@@ -222,6 +250,10 @@ Hardware/
 │   ├── stereobm_sweep.py              (StereoBM parameter sweep)
 │   ├── reanalyze_depth.py             (re-measure depth over ROIs)
 │   └── run_test.sh                    (capture test + memory logging)
+├── sensors/                      <- MPU-6500 + Pi Camera, independent of the stereo pair
+│   ├── sync_clock.py                  (shared wall-clock session, everything stamps off this)
+│   ├── mpu6500.py                     (I2C IMU driver + CSV logger)
+│   └── picam_record.py                (CSI camera recorder + per-frame timestamp log)
 └── docs/
     └── session_log_summary.txt        (Pi diagnostics findings, 2026-08-19)
 ```
