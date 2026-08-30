@@ -36,8 +36,8 @@ BOARD_ROWS = 4   # inner corners, vertical
 SQUARE_SIZE_M = 0.026  # measured with ruler off the iPad screen -> meters
 
 # --- confirmed L/R device mapping (from cover-lens test) ---
-LEFT_DEV  = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
-RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0"
+LEFT_DEV  = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0"
+RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
 
 WIDTH, HEIGHT = 352, 288
 TARGET_PAIRS = 40          # more views than before -- compensates for fewer

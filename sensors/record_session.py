@@ -45,8 +45,8 @@ import stereo_params as sp  # noqa: E402
 import sync_clock
 from mpu6500 import MPU6500
 
-LEFT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
-RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0"
+LEFT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0"
+RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
 WIDTH, HEIGHT = 352, 288   # must match the resolution stereo_calibration.npz was built at
 WARMUP_FRAMES = 10
 SAMPLE_FRAC = 0.15         # centered ROI fraction, same convention as disparity_test.py
