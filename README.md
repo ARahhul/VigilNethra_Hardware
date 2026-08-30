@@ -110,9 +110,24 @@ data mixed into it, and one CSV with a depth+IMU row per sample.
 
 ```bash
 python3 sync_clock.py --start
-python3 record_session.py --seconds 60 --rate 8 \
-    --log depth_imu_log.csv --video session_clip.h264
+python3 record_session.py --seconds 60 --rate 8
+python3 record_session.py --seconds 60 --tag hallway15m   # label the run
+python3 record_session.py --seconds 60 --no-video         # log only
 ```
+
+Each run creates its own timestamped folder, so a second run can never
+overwrite the first, and everything from one session stays together:
+
+```
+~/sessions/20260830T225354_hallway15m/
+    depth_imu_log.csv   raw measurements, one row per sample
+    clip.h264           Pi Camera footage (no log data mixed in)
+    summary.txt         auto-generated -- which rows are trustworthy
+```
+
+`summary.txt` is written automatically at the end of every run, so the
+interpretation always travels with the raw data (see Stage 6). Pass `--log`
+or `--video` explicitly if you need a specific path instead.
 
 - `depth_imu_log.csv` columns: `epoch_time, elapsed_s, depth_m,
   depth_valid_pct, ax_g, ay_g, az_g, gx_dps, gy_dps, gz_dps`. `depth_m` is

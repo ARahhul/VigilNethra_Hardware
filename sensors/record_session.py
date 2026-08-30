@@ -24,10 +24,23 @@ LOOP RATE
     can sustain just makes each loop iteration take as long as it takes
     (frames are captured fresh each iteration, never queued/dropped).
 
+OUTPUT LAYOUT
+    Every run creates its own timestamped folder so nothing is overwritten:
+
+        ~/sessions/20260830T224228_hallway15m/
+            depth_imu_log.csv   raw measurements, one row per sample
+            clip.h264           Pi Camera footage (no log data mixed in)
+            summary.txt         which rows are trustworthy -- see
+                                describe_session.py
+
+    Defaults previously wrote fixed filenames into the current directory,
+    so a second run silently clobbered the first.
+
 Run on the Pi (needs stereo_calibration.npz in the cwd -- see pipeline/):
     python3 sync_clock.py --start
-    python3 record_session.py --seconds 60 --rate 10 \
-        --log depth_imu_log.csv --video clip.h264
+    python3 record_session.py --seconds 60 --rate 10
+    python3 record_session.py --seconds 60 --tag hallway15m
+    python3 record_session.py --seconds 60 --no-video     # log only
 """
 import argparse
 import csv
@@ -50,6 +63,24 @@ RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
 WIDTH, HEIGHT = 352, 288   # must match the resolution stereo_calibration.npz was built at
 WARMUP_FRAMES = 10
 SAMPLE_FRAC = 0.15         # centered ROI fraction, same convention as disparity_test.py
+
+# Each run gets its own timestamped folder here, so nothing is ever silently
+# overwritten by the next run and a session's log, video and summary stay
+# together. Previously everything defaulted to fixed names in the current
+# directory, which meant a second run clobbered the first.
+SESSIONS_DIR = os.path.expanduser("~/sessions")
+
+
+def make_run_dir(sessions_dir, tag=None):
+    """Create and return ~/sessions/<timestamp>[_tag]/ for this run."""
+    name = time.strftime("%Y%m%dT%H%M%S", time.localtime())
+    if tag:
+        # keep the folder name shell-friendly
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag)
+        name = f"{name}_{safe}"
+    path = os.path.join(sessions_dir, name)
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 def open_cam(dev):
@@ -117,9 +148,19 @@ def main():
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seconds", type=float, default=30.0)
     ap.add_argument("--rate", type=float, default=10.0, help="target log rows/sec")
-    ap.add_argument("--log", default="depth_imu_log.csv")
+    ap.add_argument("--log", default=None,
+                     help="log path; default is a timestamped file inside "
+                          "the run's own folder under ~/sessions/")
     ap.add_argument("--video", default=None,
-                     help="Pi Camera output path; omit to skip video recording")
+                     help="Pi Camera output path. Omit to record video into "
+                          "the run folder; use --no-video to skip video.")
+    ap.add_argument("--no-video", action="store_true",
+                     help="skip Pi Camera recording entirely")
+    ap.add_argument("--sessions-dir", default=SESSIONS_DIR,
+                     help=f"root for run folders (default {SESSIONS_DIR})")
+    ap.add_argument("--tag", default=None,
+                     help="optional label appended to the run folder name, "
+                          "e.g. --tag hallway15m")
     ap.add_argument("--video-width", type=int, default=1296)
     ap.add_argument("--video-height", type=int, default=972)
     ap.add_argument("--calib", default="stereo_calibration.npz")
@@ -127,6 +168,14 @@ def main():
 
     session = sync_clock.create_session()
     print(f"Attached to session {session['session_id']}")
+
+    run_dir = make_run_dir(args.sessions_dir, args.tag)
+    log_path = args.log or os.path.join(run_dir, "depth_imu_log.csv")
+    if args.no_video:
+        video_path = None
+    else:
+        video_path = args.video or os.path.join(run_dir, "clip.h264")
+    print(f"Run folder: {run_dir}")
 
     calib = np.load(args.calib)
     Q = calib["Q"]
@@ -156,21 +205,21 @@ def main():
               "integrate orientation from the gyro.")
 
     picam2 = None
-    if args.video:
-        picam2 = start_picam_recording(args.video, args.video_width, args.video_height)
-        print(f"Recording video -> {args.video} (no log data mixed in)")
+    if video_path:
+        picam2 = start_picam_recording(video_path, args.video_width, args.video_height)
+        print(f"Recording video -> {video_path} (no log data mixed in)")
 
     period = 1.0 / args.rate
     rows_written = 0
     t_start = sync_clock.now()
 
     try:
-        with open(args.log, "w", newline="") as f:
+        with open(log_path, "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["epoch_time", "elapsed_s", "depth_m", "depth_valid_pct",
                               "roi_samples", "imu_frame_dt_ms",
                               "ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps"])
-            print(f"Logging depth+IMU to {args.log} at ~{args.rate}Hz for {args.seconds}s")
+            print(f"Logging depth+IMU to {log_path} at ~{args.rate}Hz for {args.seconds}s")
 
             while (sync_clock.now() - t_start) < args.seconds:
                 loop_t0 = sync_clock.now()
@@ -224,7 +273,25 @@ def main():
             picam2.stop_recording()
             picam2.close()
 
-    print(f"Wrote {rows_written} depth+IMU rows to {args.log}")
+    print(f"Wrote {rows_written} depth+IMU rows to {log_path}")
+
+    # Write the human/LLM-readable summary next to the raw log, so a run
+    # folder is self-contained: raw data, video, and the interpretation that
+    # states which rows are trustworthy. Without this the summary is an extra
+    # step people forget, and the raw CSV gets read as if every row were real.
+    try:
+        import describe_session
+        with open(log_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        if rows:
+            summary_path = os.path.join(os.path.dirname(log_path) or ".",
+                                        "summary.txt")
+            with open(summary_path, "w") as f:
+                f.write(describe_session.describe(rows, 7) + "\n")
+            print(f"Wrote summary to {summary_path}")
+    except Exception as e:   # never lose a recording over a reporting failure
+        print(f"NOTE: could not write summary ({e}). Raw log is unaffected; "
+              f"run: python3 describe_session.py {log_path}", file=sys.stderr)
 
 
 if __name__ == "__main__":
