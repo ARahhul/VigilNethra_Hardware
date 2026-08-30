@@ -38,6 +38,7 @@ DEPLOYMENT NOTE
 """
 import json
 import os
+import subprocess
 import time
 
 DEFAULT_SESSION_FILE = os.path.expanduser("~/vie_session.json")
@@ -48,6 +49,39 @@ def now():
     return time.time()
 
 
+def ntp_synchronized():
+    """True/False if the system clock is NTP-disciplined, None if unknown.
+
+    WHY THIS MATTERS ON THIS BOARD
+        The Pi Zero 2 W has no battery-backed RTC (`timedatectl` reports
+        "RTC time: n/a"). With no network at boot the kernel resumes the
+        clock from the last shutdown time, so time.time() returns a
+        plausible-looking but WRONG epoch -- silently. Every epoch_time in
+        a log recorded in that state is fiction, and nothing about the
+        numbers looks unusual.
+
+        This is not fixable in software; the honest response is to record
+        whether the clock was trustworthy at session start so the log
+        carries its own provenance. elapsed_s (relative to session start)
+        stays valid either way -- only absolute epoch time is affected.
+    """
+    try:
+        out = subprocess.run(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            capture_output=True, text=True, timeout=5)
+        val = out.stdout.strip().lower()
+        if val in ("yes", "true"):
+            return True
+        if val in ("no", "false"):
+            return False
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # Fallback: systemd-timesync drops this file once it has synced.
+    if os.path.exists("/run/systemd/timesync/synchronized"):
+        return True
+    return None
+
+
 def create_session(path=DEFAULT_SESSION_FILE, force=False):
     """Write a new session marker, or return the existing one.
 
@@ -56,12 +90,25 @@ def create_session(path=DEFAULT_SESSION_FILE, force=False):
     """
     if not force and os.path.exists(path):
         return load_session(path)
+    synced = ntp_synchronized()
     session = {
         "session_id": time.strftime("%Y%m%dT%H%M%S", time.localtime()),
         "start_epoch": now(),
+        # Provenance for every timestamp in this session -- see
+        # ntp_synchronized(). None means "could not determine".
+        "ntp_synchronized": synced,
     }
     with open(path, "w") as f:
         json.dump(session, f, indent=2)
+    if synced is not True:
+        state = "NOT synchronized" if synced is False else "UNKNOWN"
+        print(f"WARNING: system clock is {state} (no RTC on this board).\n"
+              f"         Absolute epoch_time values in this session may be "
+              f"wrong by hours or more.\n"
+              f"         elapsed_s is still valid -- it is relative to "
+              f"session start.\n"
+              f"         Fix: connect the Pi to a network and wait for NTP "
+              f"(check `timedatectl`).")
     return session
 
 
@@ -92,11 +139,14 @@ if __name__ == "__main__":
         session = create_session(force=True)
         print(f"Started session {session['session_id']} "
               f"at epoch {session['start_epoch']:.3f} -> {DEFAULT_SESSION_FILE}")
+        print(f"Clock: NTP synchronized = {session.get('ntp_synchronized')}")
     else:
         try:
             session = load_session()
             print(f"Active session {session['session_id']}, "
                   f"started {elapsed(session):.1f}s ago")
+            print(f"Clock at session start: NTP synchronized = "
+                  f"{session.get('ntp_synchronized')}")
         except FileNotFoundError as e:
             print(e)
             sys.exit(1)

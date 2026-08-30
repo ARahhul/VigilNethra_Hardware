@@ -77,15 +77,39 @@ def start_picam_recording(video_path, width, height):
     return picam2
 
 
+def grab_rectified_gray(left, right, calib):
+    """One synchronized pair, rectified and greyscaled. (None, None) on failure."""
+    gl = left.grab()
+    gr = right.grab()
+    ok_l, frame_l = left.retrieve()
+    ok_r, frame_r = right.retrieve()
+    if not (gl and gr and ok_l and ok_r):
+        return None, None
+    rect_l = cv2.remap(frame_l, calib["Left_Map1"], calib["Left_Map2"],
+                       cv2.INTER_LINEAR)
+    rect_r = cv2.remap(frame_r, calib["Right_Map1"], calib["Right_Map2"],
+                       cv2.INTER_LINEAR)
+    return (cv2.cvtColor(rect_l, cv2.COLOR_BGR2GRAY),
+            cv2.cvtColor(rect_r, cv2.COLOR_BGR2GRAY))
+
+
 def estimate_depth_m(gray_l, gray_r, stereo, Q):
-    """Median depth (metres) in the centered ROI, or None if nothing usable."""
+    """(median depth in metres or None, coverage %, ROI sample count).
+
+    roi_samples is returned because it is the one per-row quantity that
+    correlates with trustworthiness: depth_valid_pct does NOT separate good
+    rows from the ~10% gross failures (both sit near 0.5-1.0%), whereas
+    failures skew toward low sample counts. It is a weak signal, not a gate
+    -- a failure has been observed at 111 samples -- so it is recorded for
+    downstream filtering rather than used to drop rows here.
+    """
     disp = sp.compute_disparity(gray_l, gray_r, stereo=stereo)
     depth_m = sp.depth_from_disparity(disp, Q)
     roi_depth = sp.sample_roi_depth(depth_m, disp, *sp.centered_roi(SAMPLE_FRAC))
     valid_pct = (disp > 0).mean() * 100
     if len(roi_depth) == 0:
-        return None, valid_pct
-    return float(np.median(roi_depth)), valid_pct
+        return None, valid_pct, 0
+    return float(np.median(roi_depth)), valid_pct, len(roi_depth)
 
 
 def main():
@@ -117,7 +141,19 @@ def main():
         left.retrieve()
         right.retrieve()
 
+    # Fail fast if the cameras are swapped -- one second here versus an
+    # entire session of plausible-looking garbage. See stereo_params.
+    gl0, gr0 = grab_rectified_gray(left, right, calib)
+    if gl0 is None:
+        raise RuntimeError("could not capture a pair for the orientation check")
+    _, n_cfg, n_swp = sp.verify_orientation(gl0, gr0, stereo=stereo)
+    print(f"Orientation check OK (configured={n_cfg} vs swapped={n_swp} valid px)")
+
     imu = MPU6500()
+    if imu.gyro_bias == (0.0, 0.0, 0.0):
+        print("NOTE: no gyro bias calibration found. Run "
+              "`python3 mpu6500.py --calibrate-gyro` if you intend to "
+              "integrate orientation from the gyro.")
 
     picam2 = None
     if args.video:
@@ -132,30 +168,39 @@ def main():
         with open(args.log, "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["epoch_time", "elapsed_s", "depth_m", "depth_valid_pct",
+                              "roi_samples", "imu_frame_dt_ms",
                               "ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps"])
             print(f"Logging depth+IMU to {args.log} at ~{args.rate}Hz for {args.seconds}s")
 
             while (sync_clock.now() - t_start) < args.seconds:
                 loop_t0 = sync_clock.now()
 
-                gl = left.grab()
-                gr = right.grab()
-                ok_l, frame_l = left.retrieve()
-                ok_r, frame_r = right.retrieve()
-                if not (gl and gr and ok_l and ok_r):
+                t_frame = sync_clock.now()   # stereo pair acquisition instant
+                gray_l, gray_r = grab_rectified_gray(left, right, calib)
+                if gray_l is None:
                     print("WARNING: dropped a stereo pair capture", file=sys.stderr)
                     continue
 
-                rect_l = cv2.remap(frame_l, calib["Left_Map1"], calib["Left_Map2"],
-                                    cv2.INTER_LINEAR)
-                rect_r = cv2.remap(frame_r, calib["Right_Map1"], calib["Right_Map2"],
-                                    cv2.INTER_LINEAR)
-                gray_l = cv2.cvtColor(rect_l, cv2.COLOR_BGR2GRAY)
-                gray_r = cv2.cvtColor(rect_r, cv2.COLOR_BGR2GRAY)
-
-                depth_m, valid_pct = estimate_depth_m(gray_l, gray_r, stereo, Q)
+                # Read the IMU IMMEDIATELY after the frame grab, BEFORE the
+                # depth computation. Doing it after cost ~200ms of skew: the
+                # StereoBM pass (~140ms) sat between the two sensors, so
+                # every IMU sample described the rig ~0.2s after its frame.
+                # This is only visible because imu_frame_dt_ms is recorded --
+                # it was invisible for the whole session before that.
+                t_imu = sync_clock.now()
                 ax, ay, az, gx, gy, gz = imu.read()
+
+                depth_m, valid_pct, n_roi = estimate_depth_m(gray_l, gray_r, stereo, Q)
                 ts = sync_clock.now()
+
+                # Measured IMU-vs-frame offset for THIS row. The two sensors
+                # are sampled sequentially in one thread, so they are not
+                # simultaneous; recording the gap makes the misalignment
+                # explicit instead of implied. This is the software-side
+                # component only -- it does not include either sensor's
+                # internal acquisition latency, which needs a physical
+                # shared-event calibration to characterise.
+                imu_frame_dt_ms = (t_imu - t_frame) * 1000.0
 
                 # 3 decimal places on IMU fields: the MPU-6500 is not more
                 # precise than that (see mpu6500.py's ACCEL_SCALE/GYRO_SCALE
@@ -163,7 +208,8 @@ def main():
                 # float's 8-9 trailing digits were noise, not signal.
                 writer.writerow([f"{ts:.6f}", f"{sync_clock.elapsed(session):.6f}",
                                   "" if depth_m is None else f"{depth_m:.3f}",
-                                  f"{valid_pct:.1f}",
+                                  f"{valid_pct:.1f}", n_roi,
+                                  f"{imu_frame_dt_ms:.1f}",
                                   f"{ax:.3f}", f"{ay:.3f}", f"{az:.3f}",
                                   f"{gx:.3f}", f"{gy:.3f}", f"{gz:.3f}"])
                 rows_written += 1

@@ -50,6 +50,17 @@ GROSS_FAILURE_RATE_PCT = 10   # share of readings that are ~2x off
 # flagged, but far below the ~100% deviation a gross failure shows.
 SUSPECT_DEVIATION = 0.35
 
+# Secondary signal: ROI sample count. Unlike depth_valid_pct (which does NOT
+# separate good rows from failures -- both sit near 0.5-1.0% coverage), the
+# number of pixels the median was computed over does separate them. Measured
+# on one 75-row session: good rows averaged 138 samples, gross failures 32,
+# and a threshold of 60 caught 10/10 failures while dropping 4/51 good rows.
+#
+# Fitted on a SINGLE session in one scene, so it is used only to corroborate
+# the temporal-consistency test above, never on its own -- a genuinely
+# low-texture but correct reading would also have few samples.
+LOW_SAMPLE_THRESHOLD = 60
+
 STILL_GYRO_DPS = 5.0     # below this on all axes = not rotating
 STILL_ACCEL_DELTA = 0.08  # deviation from 1g rest magnitude
 
@@ -102,13 +113,18 @@ def describe(rows, window):
     depths = [fnum(r, "depth_m") for r in rows]
     n = len(rows)
 
+    samples = [fnum(r, "roi_samples") for r in rows]  # absent in older logs
+
     suspect = [False] * n
+    low_sample = [False] * n
     for i, d in enumerate(depths):
         if d is None:
             continue
         med = rolling_median(depths, i, window)
         if med and med > 0 and abs(d - med) / med > SUSPECT_DEVIATION:
             suspect[i] = True
+        if samples[i] is not None and samples[i] < LOW_SAMPLE_THRESHOLD:
+            low_sample[i] = True
 
     good = [d for d, s in zip(depths, suspect) if d is not None and not s]
     missing = sum(1 for d in depths if d is None)
@@ -171,8 +187,12 @@ def describe(rows, window):
                 A(f"  ... and {n_suspect - shown} more")
                 break
             med = rolling_median(depths, i, window)
+            extra = ""
+            if samples[i] is not None:
+                extra = (f", only {int(samples[i])} ROI samples"
+                         if low_sample[i] else f", {int(samples[i])} samples")
             A(f"  t={elapsed[i]:6.1f}s  read {depths[i]:.1f}m  "
-              f"while neighbours were ~{med:.1f}m  [motion: {states[i]}]")
+              f"while neighbours were ~{med:.1f}m  [motion: {states[i]}{extra}]")
             shown += 1
         A("  These match this rig's known ~2x-too-far failure mode. Treat")
         A("  them as measurement errors, not as the object jumping.")

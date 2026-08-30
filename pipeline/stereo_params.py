@@ -119,6 +119,52 @@ def compute_disparity(gray_l, gray_r, stereo=None, use_wls=False):
     return raw.astype(np.float32) / 16.0
 
 
+class CameraOrientationError(RuntimeError):
+    """Raised when the L/R feeds look physically swapped."""
+
+
+def verify_orientation(gray_l, gray_r, stereo=None, min_ratio=2.0, raise_on_fail=True):
+    """Fail fast if the LEFT/RIGHT camera feeds are swapped.
+
+    WHY THIS EXISTS
+        LEFT_DEV/RIGHT_DEV are keyed to physical USB hub ports. Re-plugging
+        the cameras into each other's port, or remounting them on opposite
+        sides of the rig, swaps them without changing a single path -- and
+        nothing errors. StereoBM searches for positive disparity only, so
+        with the feeds swapped every true correspondence sits at negative
+        disparity: the matcher finds almost nothing real and reports medians
+        built from spurious matches. That failure cost an entire debugging
+        session once (four runs of one static scene gave 379/435/441/694cm)
+        because the output looks like bad depth, not like a wiring fault.
+
+        The tell is cheap to compute: feed the pair in both orders and
+        compare valid-pixel counts. Correct order wins decisively; swapped
+        order loses by a large factor. Measured on the real fault: 0.26%
+        valid as configured vs 3.19% swapped, a 12x difference.
+
+    Returns (ok, n_configured, n_swapped). Costs ~2 matcher passes, run once
+    per session at startup rather than per frame.
+    """
+    if stereo is None:
+        stereo = make_matcher()
+    n_cfg = int((stereo.compute(gray_l, gray_r) > 0).sum())
+    n_swp = int((stereo.compute(gray_r, gray_l) > 0).sum())
+
+    # Only meaningful if the swapped order is decisively better AND there is
+    # enough signal to judge. A near-empty scene (lens capped, dark room)
+    # produces two small numbers whose ratio is noise, not evidence.
+    ok = not (n_swp > n_cfg * min_ratio and n_swp > 200)
+    if not ok and raise_on_fail:
+        raise CameraOrientationError(
+            f"LEFT/RIGHT cameras appear SWAPPED: the configured order gives "
+            f"{n_cfg} valid disparity pixels, the swapped order gives {n_swp} "
+            f"({n_swp/max(n_cfg,1):.1f}x more).\n"
+            f"Depth output would be unusable. Check that LEFT_DEV is the "
+            f"physically LEFT camera -- see diagnostics/lr_identify.py -- or "
+            f"swap LEFT_DEV/RIGHT_DEV if the cameras were remounted.")
+    return ok, n_cfg, n_swp
+
+
 def depth_from_disparity(disp, Q):
     """Metric depth from disparity, without building a point cloud.
 

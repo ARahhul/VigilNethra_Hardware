@@ -28,6 +28,8 @@ Run on the Pi:
 """
 import argparse
 import csv
+import json
+import os
 import sys
 import time
 
@@ -39,6 +41,8 @@ except ImportError:
     print("ERROR: smbus2 not installed. sudo apt install python3-smbus2",
           file=sys.stderr)
     raise
+
+BIAS_FILE = os.path.expanduser("~/mpu6500_bias.json")
 
 MPU_ADDR = 0x68
 WHO_AM_I = 0x75
@@ -54,9 +58,19 @@ GYRO_SCALE = 131.0      # LSB per deg/s, at +/-250 deg/s
 
 
 class MPU6500:
-    def __init__(self, bus_num=1, addr=MPU_ADDR):
+    def __init__(self, bus_num=1, addr=MPU_ADDR, bias_file=BIAS_FILE):
         self.bus = SMBus(bus_num)
         self.addr = addr
+        # Gyro zero-offset, subtracted from every read. See calibrate_gyro().
+        self.gyro_bias = (0.0, 0.0, 0.0)
+        if bias_file and os.path.exists(bias_file):
+            try:
+                with open(bias_file) as f:
+                    b = json.load(f)
+                self.gyro_bias = (b["gx"], b["gy"], b["gz"])
+            except (OSError, ValueError, KeyError):
+                print(f"WARNING: could not read {bias_file}; using zero bias",
+                      file=sys.stderr)
         who = self.bus.read_byte_data(self.addr, WHO_AM_I)
         if who not in (0x70, 0x68, 0x71, 0x73):
             # Not fatal -- some clones report other IDs -- but worth a warning
@@ -78,7 +92,7 @@ class MPU6500:
         val = (high << 8) | low
         return val - 65536 if val > 32767 else val
 
-    def read(self):
+    def read(self, apply_bias=True):
         """One (ax, ay, az, gx, gy, gz) sample in g and deg/s."""
         data = self.bus.read_i2c_block_data(self.addr, ACCEL_XOUT_H, 14)
         ax = self._to_signed16(data[0], data[1]) / ACCEL_SCALE
@@ -88,7 +102,45 @@ class MPU6500:
         gx = self._to_signed16(data[8], data[9]) / GYRO_SCALE
         gy = self._to_signed16(data[10], data[11]) / GYRO_SCALE
         gz = self._to_signed16(data[12], data[13]) / GYRO_SCALE
+        if apply_bias:
+            bx, by, bz = self.gyro_bias
+            gx, gy, gz = gx - bx, gy - by, gz - bz
         return ax, ay, az, gx, gy, gz
+
+    def calibrate_gyro(self, seconds=5.0, rate=100.0, save_to=BIAS_FILE):
+        """Measure and store the gyro zero-offset. Rig MUST be still.
+
+        WHY THIS IS NEEDED
+            A gyro at rest should read 0 deg/s on every axis. This unit does
+            not: measured over 150 stationary samples it reads gx=-0.18,
+            gy=+1.85, gz=-0.21 deg/s. The y-axis offset is stable (std 0.14),
+            so it is a bias, not noise -- the classic uncalibrated MPU-6500
+            zero-offset.
+
+            It is harmless for instantaneous rotation-rate readings, which is
+            why it went unnoticed. It is NOT harmless if anyone integrates
+            the gyro to track orientation: +1.85 deg/s accumulates about 111
+            degrees of phantom rotation per minute.
+
+            The fix is to average a few seconds at rest and subtract. Bias
+            drifts with temperature, so re-run this if the rig will operate
+            somewhere much warmer or colder than where it was calibrated.
+        """
+        n = int(seconds * rate)
+        period = 1.0 / rate
+        sx = sy = sz = 0.0
+        for _ in range(n):
+            _, _, _, gx, gy, gz = self.read(apply_bias=False)
+            sx, sy, sz = sx + gx, sy + gy, sz + gz
+            time.sleep(period)
+        bias = (sx / n, sy / n, sz / n)
+        self.gyro_bias = bias
+        if save_to:
+            with open(save_to, "w") as f:
+                json.dump({"gx": bias[0], "gy": bias[1], "gz": bias[2],
+                           "samples": n, "calibrated_epoch": time.time()},
+                          f, indent=2)
+        return bias
 
 
 def main():
@@ -99,7 +151,18 @@ def main():
                      help="stop after this many seconds (default: run until Ctrl+C)")
     ap.add_argument("--out", default="imu_log.csv")
     ap.add_argument("--bus", type=int, default=1)
+    ap.add_argument("--calibrate-gyro", action="store_true",
+                    help="measure the gyro zero-offset (keep the rig STILL) "
+                         "and save it, then exit")
     args = ap.parse_args()
+
+    if args.calibrate_gyro:
+        imu = MPU6500(bus_num=args.bus)
+        print("Calibrating gyro bias -- keep the rig COMPLETELY STILL...")
+        bx, by, bz = imu.calibrate_gyro()
+        print(f"Gyro bias: gx={bx:+.3f}  gy={by:+.3f}  gz={bz:+.3f} deg/s")
+        print(f"Saved to {BIAS_FILE}; it is applied automatically from now on.")
+        return
 
     session = sync_clock.create_session()
     print(f"Attached to session {session['session_id']}")
