@@ -23,7 +23,22 @@ import cv2
 import numpy as np
 
 # --- matcher configuration (tuned via stereobm_sweep.py) ---
-NUM_DISPARITIES = 96   # must be divisible by 16
+# Raised 96 -> 128 after widening the baseline to ~73.6cm (was ~9.7cm) for
+# longer-range depth. numDisparities sets the NEAR limit, not the far one:
+#     closest resolvable distance = focal_px * baseline / numDisparities
+# At the old 96 with the new baseline that floor was 3.06m, so anything
+# nearer had a true disparity StereoBM could not search far enough to find
+# and it returned near-empty/spurious matches. 128 -> floor ~2.29m. The far
+# end is unaffected by this setting (15m is ~19.6px, always searchable).
+#
+# HARD UPPER BOUND: keep numDisparities < 176 at 352px width.
+# StereoBM cannot compute disparity in the leftmost numDisparities columns
+# (there is nothing to search into), so the valid region is x >= that value.
+# 256 was tried and REVERTED: it put the frame CENTRE (x=176) inside the
+# dead zone, so every centred-ROI sample came back empty no matter what was
+# in front of the rig -- a structural zero, not a scene problem. 176 is the
+# frame centre; going past it breaks the default centred ROI entirely.
+NUM_DISPARITIES = 128   # must be divisible by 16, and < 176 (see above)
 BLOCK_SIZE = 9         # must be odd
 
 # Post-filter defaults. Plain StereoBM accepts ambiguous matches and emits
@@ -113,6 +128,17 @@ def depth_from_disparity(disp, Q):
     The sign of Z depends on T's sign convention from stereoCalibrate and is
     unrelated to baseline magnitude, so the magnitude is taken. Invalid pixels
     (disp <= 0) are zeroed rather than left as inf/nan.
+
+    KNOWN SYSTEMATIC OFFSET: readings run ~10% LOW on this rig. Measured
+    against a 260cm target, three reproducible runs gave 241.5 / 232.6 /
+    232.5cm (-7 to -11%, always the same direction -- a bias, not noise).
+    The cause is mechanical, not arithmetic: Stage 3 measured 2.10px mean
+    vertical offset after rectification (measure_vertical_offset.py), and
+    residual epipolar misalignment degrades block matching toward slightly
+    wrong disparities. Fixing it means a more precisely parallel/coplanar
+    camera mount and a re-calibration; deliberately NOT corrected here with
+    a fudge factor, since a scale constant would hide the real cause and
+    would not transfer to a re-mounted rig.
     """
     denom = Q[3, 2] * disp + Q[3, 3]
     with np.errstate(divide="ignore", invalid="ignore"):
