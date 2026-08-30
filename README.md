@@ -5,10 +5,11 @@ real-world distance to an object from two side-by-side camera images — the sam
 principle your two eyes use to perceive depth.
 
 The project takes you from two raw, uncalibrated USB webcams all the way to a
-**metric depth estimate in centimetres**, through four pipeline stages:
+**metric depth estimate**, and then to a synced multi-sensor recording:
 
 ```
-capture chessboard pairs  ->  calibrate + rectify  ->  verify alignment  ->  measure depth
+capture chessboard pairs -> calibrate + rectify -> verify alignment
+    -> measure depth -> record depth+IMU+video -> annotate the log
 ```
 
 > **Documentation map**
@@ -41,7 +42,8 @@ python3 capture_calibration_pairs.py
   across the frame). A pair auto-saves the moment **both** cameras cleanly detect
   the full board.
 - Saves to `./calib_pairs/chessboard-L{n}.png` / `chessboard-R{n}.png`.
-- Target **≥ 15–30 pairs**. `Ctrl+C` to stop early.
+- Target **40 pairs** (the script stops there automatically). `Ctrl+C` to stop
+  early; below ~20 the calibration warns that it may be unstable.
 
 ### Stage 2 — calibrate + rectify
 
@@ -53,7 +55,9 @@ python3 run_stereo_calibration.py
   computes the rectification maps.
 - Writes **`stereo_calibration.npz`** (intrinsics, extrinsics, rectification maps, Q matrix).
 - **Read the RMS output:** `< 0.5` good · `0.5–1.0` usable · `> 1.0` re-shoot.
-  It also prints the recovered baseline — it should be near your measured ~9.6 cm.
+  It also prints the recovered baseline — it should be near your tape measurement
+  (~73.6 cm on this rig). A good RMS with a wrong baseline means the solve found
+  the wrong geometry.
 
 If calibration looks off, find the bad pair(s) before re-shooting everything:
 
@@ -90,9 +94,10 @@ python3 disparity_test.py 80
 - Computes a StereoBM disparity map, converts to metric depth via the Q matrix,
   and reports the estimated distance at the frame centre (plus error vs the known
   distance you passed).
-- **Usable range with this ~9.6 cm baseline: ~0.3–2 m.** Use a **textured**
-  object (not a blank wall or the chessboard — repetitive/blank surfaces give
-  garbage disparity).
+- **Range with the 73.6 cm baseline:** near limit ~2.3 m (set by
+  `numDisparities=128`), far end usable to ~15 m in principle — but **only 2.6 m
+  has been validated by measurement**. Use a **textured** object (not a blank wall
+  or repetitive fabric — those give garbage disparity regardless of calibration).
 
 Tune without re-capturing:
 
@@ -130,13 +135,18 @@ interpretation always travels with the raw data (see Stage 6). Pass `--log`
 or `--video` explicitly if you need a specific path instead.
 
 - `depth_imu_log.csv` columns: `epoch_time, elapsed_s, depth_m,
-  depth_valid_pct, ax_g, ay_g, az_g, gx_dps, gy_dps, gz_dps`. `depth_m` is
-  blank on a row where the centered ROI had no usable disparity (out of
-  range / untextured / a covered lens) — see `pipeline/disparity_test.py`'s
-  notes.
-- `session_clip.h264` is Pi Camera footage only, recorded in parallel — the
-  2 USB webcams stay the stereo pair and are never written to disk here
-  (only used to compute `depth_m` in memory, frame by frame).
+  depth_valid_pct, roi_samples, imu_frame_dt_ms, ax_g, ay_g, az_g, gx_dps,
+  gy_dps, gz_dps`. `depth_m` is blank when the centred ROI had no usable
+  disparity. **`depth_valid_pct` is not a confidence signal** — it does not
+  separate good rows from the ~10% gross failures; `roi_samples` does that
+  better (see Stage 6).
+- `clip.h264` is Pi Camera footage only — the 2 USB webcams stay the stereo
+  pair and are never written to disk (used only to compute `depth_m` in
+  memory, frame by frame).
+- The rig checks at startup that the cameras are not physically swapped, and
+  aborts if they are.
+- Run `python3 mpu6500.py --calibrate-gyro` once (rig still) to zero the
+  gyro's +1.86 °/s Y-axis bias before integrating orientation.
 - Loop rate is bounded by StereoBM compute time (~18fps ceiling on this CPU,
   see `pipeline/disparity_test.py`); `--rate` above that just runs as fast
   as the matcher allows.
@@ -207,12 +217,12 @@ scene-dependent rather than sporadic noise.
 | Compute | Raspberry Pi (armv7l, Debian/Raspbian, kernel 6.18.x) |
 | Cameras | 2× identical USB (UVC) webcams, MJPEG-capable |
 | USB | Both cameras on the same USB hub (root device `3f980000.usb`) |
-| Baseline | ~**9.6 cm** (original), being widened to **~75-80 cm** for longer-range depth — see note below |
+| Baseline | **73.56 cm** (recovered by calibration; tape-measured ~75 cm). Originally ~9.6 cm — see note below |
 | Calibration target | Chessboard displayed full-screen on a 10.2in iPad (7th/8th/9th gen share this panel), **6×5 squares → 5×4 inner corners**, **26 mm** square size (ruler-measured off the screen) |
 
-> **Why the baseline is changing:** `disparity(px) = focal_length(px) × baseline / distance`.
-> At the original ~9.6cm baseline, a 15m-distant object produces well under
-> 1px of disparity — physically unresolvable, not a tuning problem. Widening
+> **Why the baseline was changed:** `disparity(px) = focal_length(px) × baseline / distance`.
+> At the original ~9.6cm baseline, a 15m-distant object produces only ~2.5px
+> of disparity — physically unresolvable, not a tuning problem. Widening
 > to ~75-80cm brings 15m back into a workable ~20px of disparity, at the cost
 > of a much smaller close-range overlap zone: both cameras' fields of view
 > only fully overlap past **~0.9m**, which is why the calibration target

@@ -13,11 +13,13 @@ This document is the deep dive.
 1. [What we are building and why](#1-what-we-are-building-and-why)
 2. [How stereo depth works (the intuition, then the math)](#2-how-stereo-depth-works)
 3. [The hardware, in detail](#3-the-hardware-in-detail)
-4. [The four-stage pipeline](#4-the-four-stage-pipeline)
+4. [The pipeline, stage by stage](#4-the-pipeline-stage-by-stage)
    - [Stage 1 — Capture calibration pairs](#stage-1--capture-calibration-pairs)
    - [Stage 2 — Calibrate and rectify](#stage-2--calibrate-and-rectify)
    - [Stage 3 — Verify rectification](#stage-3--verify-rectification)
    - [Stage 4 — Disparity and depth](#stage-4--disparity-and-depth)
+   - [Stage 5 — Multi-sensor recording](#stage-5--multi-sensor-recording)
+   - [Stage 6 — Making a log safe to read](#stage-6--making-a-log-safe-to-read)
 5. [The diagnostic toolbox](#5-the-diagnostic-toolbox)
 6. [The calibration file, field by field](#6-the-calibration-file-field-by-field)
 7. [War stories: bugs found and fixed](#7-war-stories-bugs-found-and-fixed)
@@ -29,13 +31,24 @@ This document is the deep dive.
 
 A **stereo depth camera**: two ordinary USB webcams bolted a fixed distance apart,
 plus software that turns their two images into a **distance measurement** ("that
-object is 82 cm away"). It's the same trick your eyes and brain use — compare two
+object is 2.4 m away"). It's the same trick your eyes and brain use — compare two
 slightly different views and infer depth from how much things shift.
+
+Around that core sits a **recording system**: an MPU-6500 IMU (accelerometer +
+gyroscope) and a Raspberry Pi Camera, all stamped against one shared clock so a
+depth reading, an inertial sample, and a video frame can be lined up afterwards.
+The deliverable is not a single number — it is a session you can go back and
+reason about.
 
 Why build it from webcams instead of buying a depth sensor? Because it teaches the
 full computer-vision pipeline end to end: camera I/O, lens calibration, epipolar
-geometry, stereo matching, and the honest accounting of where the measurement
-stops being trustworthy.
+geometry, stereo matching, multi-sensor time sync, and the honest accounting of
+where the measurement stops being trustworthy.
+
+That last part is not decoration. About **10 % of this rig's depth readings are
+gross failures** that look exactly like valid data, and the header column that
+appears to be a confidence signal does not separate them. A large part of this
+document is about how that was found and what the system does about it.
 
 ---
 
@@ -62,7 +75,7 @@ depth   Z  =  ───────
 ```
 
 - `f` = focal length in **pixels** (comes from calibration).
-- `B` = baseline in **metres** (~0.096 m here).
+- `B` = baseline in **metres** (0.7356 m here).
 - `Z` = distance to the point in **metres**.
 
 ### 2.3 Why we can't just do this on raw images
@@ -94,34 +107,69 @@ flowchart LR
 
 ## 3. The hardware, in detail
 
-- **Two identical USB (UVC) webcams** on a **single shared USB hub** (root device
-  `3f980000.usb` on the Pi). Sharing one bus is the source of a couple of quirks
-  documented below (a startup stall, and an fps ceiling).
-- **Baseline ≈ 9.6 cm** between lens centres. This single number sets the usable
-  depth range: small baseline → good up close, noisy far away.
-- **Calibration target:** a printed chessboard, **9×7 squares**, which gives
-  **8×6 *inner* corners** (48 detectable points per image). Square size **26.67 mm**
-  (1.05 in), **measured with a ruler on the actual printout** rather than trusting
-  the source PDF — a print scale error would otherwise poison every measurement.
+- **Compute:** Raspberry Pi Zero 2 W (ARMv7l, 4 cores, **424 MB RAM**, no RTC).
+- **Two identical USB (UVC) webcams** (ZEB LIVE PRO) on a **single shared USB hub**
+  (root device `3f980000.usb`). Sharing one bus is the source of a couple of
+  quirks documented below (a startup stall, and an fps ceiling).
+- **Baseline = 73.56 cm** between lens centres, recovered by calibration and
+  cross-checked against a tape measure (~75 cm). This single number sets the
+  usable depth range.
+- **Raspberry Pi Camera (OV5647)** on the CSI ribbon — records video only, and is
+  **not** part of the stereo pair.
+- **MPU-6500 IMU** on I²C at address `0x68`: 3-axis accelerometer (±2 g) and
+  gyroscope (±250 °/s). Wired VCC→pin 1 (3.3 V), GND→pin 6, SDA→pin 3 (GPIO 2),
+  SCL→pin 5 (GPIO 3).
+- **Calibration target:** a chessboard displayed **full-screen on a 10.2 in iPad**
+  (7th/8th/9th gen share this panel), **6×5 squares → 5×4 inner corners** (20
+  points per image), square size **26 mm**, **measured with a ruler against the
+  screen** rather than computed from the rated PPI.
 
-### Camera identity — a real problem
+### Why the baseline was rebuilt from 9.6 cm to 73.6 cm
+
+The original rig had a ~9.6 cm baseline and an honest working range of 0.3–2 m.
+Reaching 15 m is not a tuning problem — it is arithmetic:
+
+| Baseline | Disparity at 15 m | Usable? |
+|---|---:|---|
+| 9.6 cm | 2.5 px | No — below the noise floor |
+| 73.6 cm | 19.6 px | Yes |
+
+The cost is at the near end. Two cameras 73.6 cm apart do not see the same scene
+until roughly **0.9 m** away, so anything closer is invisible to one of them.
+Widening the baseline trades near range for far range; nothing else does.
+
+This rebuild is also why the calibration target changed. At the ~1–1.5 m standoff
+now needed for both fields of view to overlap, the old printed board's 26.67 mm
+squares would be a handful of pixels across and undetectable — hence a physically
+larger, coarser board with fewer corners per view (20 vs 48), compensated by
+capturing more views (40 vs 30).
+
+### Camera identity — a real problem, twice
 
 `/dev/video0` and `/dev/video1` can swap on every boot, so the project never uses
 them. Instead it uses **`by-path`** names tied to the physical USB port:
 
 | Role | Port | Device path |
 |------|------|-------------|
-| LEFT | 1.3 | `…usb-0:1.3:1.0-video-index0` |
-| RIGHT | 1.2 | `…usb-0:1.2:1.0-video-index0` |
+| LEFT | 1.2 | `…usb-0:1.2:1.0-video-index0` |
+| RIGHT | 1.3 | `…usb-0:1.3:1.0-video-index0` |
 
-Which port is physically left vs right was confirmed empirically by
-`lr_identify.py` (cover a lens, watch which port darkens).
+Note these are the **opposite** of what earlier versions of this document said.
+`by-path` naming solves boot-order instability, but it binds a role to a *port* —
+and when the cameras were remounted at the wider baseline, the camera on port 1.3
+ended up physically on the right. Nothing errored; the pipeline simply produced
+confident nonsense for an entire session (see [§7.5](#75-the-swapped-cameras)).
+
+Which port is physically left vs right is confirmed empirically by
+`lr_identify.py` (cover a lens, watch which port darkens), and is now also
+verified automatically at startup by `stereo_params.verify_orientation()`.
 
 ---
 
-## 4. The four-stage pipeline
+## 4. The pipeline, stage by stage
 
-All four live in `pipeline/` and share the same camera-opening helper:
+Stages 1–4 live in `pipeline/`, Stages 5–6 in `sensors/`. The first four share
+the same camera-opening helper:
 
 ```python
 def open_cam(dev):
@@ -295,7 +343,7 @@ and `--rational` for the 8-coefficient distortion model.
 Left  RMS reprojection error: 0.xx
 Right RMS reprojection error: 0.xx
 Stereo RMS reprojection error: 0.xx      <- < 0.5 good, 0.5-1.0 usable, > 1.0 re-shoot
-Baseline (measured from calibration): ~9.6 cm   <- should match your ruler
+Baseline (measured from calibration): ~73.6 cm  <- should match your tape measure
 ```
 
 If the recovered baseline is wildly off (the code once produced **88 cm** from a
@@ -400,8 +448,9 @@ flowchart TD
 - **Robust ROI sampling.** Rather than trusting a single centre pixel, it takes the
   **median** over a centre 15% ROI and rejects non-physical values (`≤0` or `>10 m`)
   that near-zero disparity can produce at edges.
-- **Honesty about range.** The docstring states outright: with a ~9.6 cm baseline,
-  trustworthy depth is ~0.3–2 m; anything at 3–4 m is unresolvable noise. Use a
+- **Honesty about range.** Range is set by baseline: at 73.6 cm the near limit is
+  ~0.9 m (FOV overlap) / ~2.3 m (`numDisparities`), and 15 m is reachable in
+  principle. Only 2.6 m has been empirically validated. Use a
   **textured** object — repetitive/blank surfaces give garbage disparity regardless
   of calibration quality.
 - **`--equalize` flag.** A diagnostic that histogram-equalizes both images to test
@@ -441,6 +490,91 @@ camera-free setup step, not part of measuring depth.
 - `reanalyze_depth.py <known_cm>` — re-measures the last pair across several
   candidate ROIs (centre, upper band, quadrants…) to find a clean patch of pure
   object surface, instead of assuming dead-centre is safe.
+
+---
+
+### Stage 5 — Multi-sensor recording
+
+`sensors/record_session.py` is the deliverable-shaped stage. It drives the stereo
+pair, the IMU and the Pi Camera together and produces exactly two artifacts plus
+an interpretation:
+
+```
+~/sessions/20260830T225354_hallway15m/
+    depth_imu_log.csv   one row per sample: depth + IMU
+    clip.h264           Pi Camera footage, no log data mixed in
+    summary.txt         written automatically (Stage 6)
+```
+
+**The shared clock.** `sensors/sync_clock.py` writes `~/vie_session.json` holding
+a session id and `start_epoch`. Every logger stamps against it, so streams
+started from separate processes stay alignable. `now()` exists as a single
+function so the clock source can be changed in one place.
+
+It also records **`ntp_synchronized`**. This board has no RTC — `timedatectl`
+reports `RTC time: n/a` — so if it boots without a network, the kernel resumes
+time from the last shutdown and `time.time()` returns a plausible but wrong
+epoch, silently. That cannot be fixed in software, so the session file records
+whether the clock was trustworthy. `elapsed_s` is valid either way.
+
+**The loop, and a bug it exposed.** Each iteration:
+
+1. grab + rectify a stereo pair (`t_frame`)
+2. **read the IMU immediately** (`t_imu`)
+3. compute disparity → depth
+4. write one row, including `imu_frame_dt_ms = t_imu − t_frame`
+
+Step 2 used to come *after* step 3. Because the StereoBM pass takes ~140 ms, every
+IMU sample described the rig ~200 ms after its frame — invisible until
+`imu_frame_dt_ms` was actually recorded. Reordering cut mean skew to **46 ms**;
+the remainder is camera grab/retrieve/remap and is now visible per row rather
+than assumed away.
+
+**The columns:**
+
+| Column | Meaning |
+|---|---|
+| `epoch_time` | Wall clock — trustworthy only if `ntp_synchronized` was true |
+| `elapsed_s` | Seconds since session start — always valid |
+| `depth_m` | Median depth in the centred ROI; blank when nothing matched |
+| `depth_valid_pct` | Fraction of the frame that matched. **Not a confidence signal** — see below |
+| `roi_samples` | Pixels the median was computed over. *This* correlates with trustworthiness |
+| `imu_frame_dt_ms` | Measured IMU-vs-frame offset for this row |
+| `ax_g … gz_dps` | Accelerometer (g) and gyroscope (°/s), 3 decimals |
+
+**Gyro bias.** At rest the gyro reads **+1.86 °/s on Y** — a stable offset, not
+noise. Harmless for instantaneous rates, but ~111° of phantom rotation per minute
+if integrated for orientation. `python3 mpu6500.py --calibrate-gyro` averages 500
+stationary samples, stores them in `~/mpu6500_bias.json`, and every subsequent
+read subtracts them.
+
+### Stage 6 — Making a log safe to read
+
+This stage exists because of an uncomfortable measured fact: **~10 % of depth
+readings are gross failures** reading roughly 2× too far, and `depth_valid_pct`
+does *not* distinguish them — a failed row and a good row both sit near
+0.5–1.0 % coverage.
+
+Handed the raw CSV, any reader — human or LLM — narrates those spikes as real
+events ("the object jumped to 6.9 m and came back"). On a 225-row session that
+is 19 fabricated events, from a rig that never moved.
+
+`sensors/describe_session.py` (run automatically at the end of every Stage 5 run)
+flags them using **temporal consistency**: good readings cluster tightly (CoV
+2.5 %), failures land 2× away, so a row deviating sharply from a local rolling
+median is suspect. The rolling median deliberately **excludes the row being
+tested**, or a failure would drag the very median it is compared against.
+
+A second, corroborating signal is `roi_samples`. Measured on one session: good
+rows averaged 138 samples, failures 32, and a threshold of 60 caught 10/10
+failures at a cost of 4/51 good rows. It is used only to *support* the temporal
+test, never alone — it was fitted on a single session, and a genuinely
+low-texture-but-correct reading would also score low.
+
+Crucially, suspect rows are **flagged, never deleted**, and each flag prints the
+IMU motion state beside it — because a genuinely fast-approaching object would
+also deviate from its neighbours. The output states the rig's measured
+limitations inline so they travel with the data rather than being remembered.
 
 ---
 
@@ -507,8 +641,8 @@ instructive part of the project.
 
 ### 7.1 The 88 cm baseline / RMS 73 blowup
 
-**Symptom:** stereo calibration reported RMS ≈ 73 and a baseline of ~88 cm (the
-real baseline is ~9.6 cm). Completely unusable.
+**Symptom:** stereo calibration reported RMS ≈ 73 and a baseline of ~88 cm (on the
+original ~9.6 cm rig). Completely unusable.
 
 **Cause:** `getOptimalNewCameraMatrix` produces a *different* camera matrix meant
 for use *after* undistortion. It had been paired with the **original** distortion
@@ -557,13 +691,98 @@ correct pose gives a smooth, consistent shift, while a flip gives wildly
 inconsistent per-corner vectors (high std/range vs mean). `draw_corners.py` marks
 corner-0 so you can confirm visually. Drop the flagged pairs and re-shoot.
 
+### 7.5 The swapped cameras
+
+**Symptom.** After remounting the cameras at the wider baseline, four runs of one
+*static* scene gave 379 / 435 / 441 / 694 cm. Not merely inaccurate —
+**non-reproducible**, which is the signature of measuring noise rather than a
+scene. Valid disparity coverage sat at 0.26 %.
+
+**Cause.** The USB ports never changed, but the physical positions did: the camera
+on port 1.3 ended up on the physical *right*. StereoBM searches **positive
+disparity only**, so with the feeds swapped every true correspondence sits at
+negative disparity. The matcher found almost nothing real and reported medians
+built from spurious matches.
+
+**Why it was hard.** Nothing errors. Calibration still succeeded — `stereoCalibrate`
+happily solves the mirrored geometry, returning a good RMS (0.356) and a correct
+baseline magnitude (73.56 cm). The output looks like *bad depth*, not like a
+wiring fault, so the instinct is to tune the matcher.
+
+**Diagnosis.** Visual inspection of the pair: an object appeared further *right*
+in the frame labelled RIGHT, which is backwards. Confirmed quantitatively by
+feeding the pair in both orders — swapped gave **12× more** valid pixels (0.26 %
+→ 3.19 %) and a plausible median disparity instead of one pegged at the ceiling.
+
+**Fix.** No re-shoot was needed. The 40 captured pairs were fine, merely labelled
+backwards — swapping the filenames and re-running calibration reproduced the same
+quality with correct ordering. Device paths were swapped in all six scripts, and
+`verify_orientation()` now aborts at startup if this ever recurs.
+
+**Lesson.** A silent failure that produces plausible numbers is worse than a
+crash. Add the check that turns it into a crash.
+
+### 7.6 numDisparities: the fix that broke the frame centre
+
+**Symptom.** After widening the baseline, close objects could not be measured.
+Raising `numDisparities` from 96 → 256 to lower the near limit made it *worse*:
+`Center ROI: 0/2236 pixels have usable depth`, on every run, regardless of scene.
+
+**Cause.** `numDisparities` sets the **near** limit
+(`Z_min = f·B / numDisparities`), so raising it looks like the obvious fix. But
+StereoBM cannot compute disparity in the leftmost `numDisparities` columns — there
+is nothing to the left to search into. At 256 on a 352 px-wide frame, the valid
+region began at x = 256, and the frame **centre** (x = 176) fell inside the dead
+zone. The centred ROI was structurally guaranteed to be empty.
+
+**Fix.** Capped at 128, which keeps the centre valid (128 < 176) with a ~2.29 m
+near limit. The far end is unaffected — 15 m is ~19.6 px, searchable in any of
+these ranges. After the fix the same scene measured 241.5 cm against a 260 cm
+ground truth: 13.8 % error, versus 50–150 % before.
+
+**Lesson.** A parameter with an obvious lower bound can have a non-obvious upper
+one. "More search range" cost the only region being sampled.
+
+### 7.7 Two fixes that made things worse
+
+Both were plausible, both were tested, both were reverted. Kept on the record
+because a negative result is still a result.
+
+**WLS edge-aware filtering.** Expected to fill holes and raise coverage. Instead
+it *reduced* usable output to zero: coverage fell 1.58 % → 0.25 %, and the centre
+ROI returned nothing on all four runs. Traced on a fixed image pair — WLS
+propagates from confident anchor pixels, which requires a reasonably dense input.
+At ~1 % density it had nothing to propagate from and regressed toward zero,
+collapsing disparity from 25–127 px to **0.1–15.8 px**. Right tool at 40–60 %
+coverage, wrong tool at 1 %.
+
+**Locking exposure and white balance.** Hypothesis: the two webcams auto-adjust
+independently, and that photometric drift degrades matching. Confirmed they were
+both on auto. Locking them *did* eliminate gross failures (6.7 % → 0 %), but cut
+coverage 1.58 % → 0.69 % and raised null returns 0 % → 20 %. A later run under
+changed ambient light collapsed entirely — 0.19 % coverage, every reading in the
+355–624 cm band — because a locked camera cannot adapt. Auto-exposure was
+restored, and the rig's **best recorded results** came immediately after.
+
+### 7.8 The bug the instrumentation found
+
+Adding `imu_frame_dt_ms` to the log was meant to *document* IMU-vs-frame skew.
+The first run reported **160–230 ms** — the IMU was being read after the ~140 ms
+StereoBM pass, so every IMU sample in every log recorded up to that point was
+~200 ms out of step with its frame.
+
+The bug had been there the whole time and was invisible because nothing measured
+it. Moving the read to directly after the frame grab cut mean skew to **46 ms**.
+
+**Lesson.** Instrument the part you assume is fine.
+
 ---
 
 ## 8. Glossary
 
 | Term | Meaning |
 |------|---------|
-| **Baseline** | Physical distance between the two camera lens centres (~9.6 cm). |
+| **Baseline** | Physical distance between the two camera lens centres (73.56 cm here). Sets the resolvable depth range. |
 | **Disparity** | Horizontal pixel shift of a point between the left and right image. Bigger = closer. |
 | **Intrinsics** | A camera's internal parameters: focal length, principal point, distortion. |
 | **Extrinsics** | The pose (rotation `R`, translation `T`) of one camera relative to the other. |
@@ -576,4 +795,13 @@ corner-0 so you can confirm visually. Drop the flagged pairs and re-shoot.
 | **ORB** | Fast feature detector/descriptor, used to verify rectification. |
 | **RANSAC** | Robust fitting that rejects outliers — here, false feature matches from the repetitive chessboard. |
 | **UVC / V4L2** | USB Video Class device standard / the Linux Video4Linux2 capture API. |
+| **IMU** | Inertial Measurement Unit — here an MPU-6500: 3-axis accelerometer + 3-axis gyroscope. |
+| **Gyro bias** | A gyroscope's non-zero reading while stationary. Harmless for instantaneous rates; accumulates badly if integrated for orientation. |
+| **`numDisparities`** | How far StereoBM searches along a row. Sets the **near** limit, and blanks the leftmost columns by that same amount. |
+| **Disparity density (ρ)** | Fraction of pixels receiving a valid match. A reliability measure, not an accuracy one. |
+| **AbsRel** | Mean absolute relative error, `mean(|Z_pred − Z_gt| / Z_gt)` — a standard depth metric. |
+| **δ < 1.25** | Standard depth-estimation accuracy threshold: fraction of predictions within a 1.25× factor of ground truth. |
+| **Epipolar offset (Δy)** | Residual vertical mismatch between corresponding points after rectification. Should be ~0; measured 2.10 px here. |
+| **RTC** | Real-Time Clock — battery-backed hardware clock. This Pi has **none**, so wall-clock time is unreliable without a network. |
+| **Gross failure** | A depth reading ~2× off caused by the matcher locking onto a wrong-but-self-consistent correspondence. ~10 % of readings. |
 | **`by-path` device** | A stable device name tied to the physical USB port, immune to `/dev/videoN` renumbering. |

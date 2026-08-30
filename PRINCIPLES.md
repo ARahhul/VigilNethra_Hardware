@@ -20,9 +20,21 @@ depth  =  ───────────────────────�
                     disparity (px)
 ```
 
-- **baseline** — physical distance between the two lens centres (~9.6 cm here).
-- **focal_length** — recovered by calibration, in pixels.
+- **baseline** — physical distance between the two lens centres (**73.56 cm**,
+  recovered by calibration; originally ~9.6 cm — see below).
+- **focal_length** — recovered by calibration, in pixels (398.68 px here).
 - **disparity** — how many pixels a point moved between left and right image.
+
+> **Why the baseline changed.** The rig was rebuilt from a ~9.6 cm baseline to
+> ~73.6 cm to reach longer ranges. Baseline sets what is *physically resolvable*:
+> at 9.6 cm a 15 m object produces **2.5 px** of disparity — below the noise
+> floor, unrecoverable by any amount of tuning. At 73.6 cm the same object gives
+> **19.6 px**, which the matcher handles. Widening the baseline is the only
+> lever that moves this; it is not a software problem.
+>
+> The cost is at the near end: the two fields of view no longer overlap until
+> ~0.9 m, so close objects are invisible to one camera. Range is a design
+> choice made in hardware, traded near-for-far.
 
 The whole project exists to make that one equation trustworthy: the cameras must
 be **calibrated** (so focal length and lens distortion are known) and **rectified**
@@ -46,17 +58,24 @@ flowchart LR
 
 ## 2. What the project contains
 
-Two kinds of scripts:
+Three kinds of scripts, plus documentation:
 
 | Kind | Purpose | Location |
 |------|---------|----------|
-| **Pipeline** | The 4 stages that turn raw cameras into a depth measurement. Run in order. | `pipeline/` |
-| **Diagnostics** | Tools built *while debugging* to isolate hardware quirks, verify each stage, and tune parameters. | `diagnostics/` |
+| **Pipeline** | Stages 1–4: raw cameras → a calibrated depth measurement. Run in order. | `pipeline/` |
+| **Sensors** | Stages 5–6: multi-sensor recording (stereo depth + IMU + Pi Camera) on one shared clock, and turning the raw log into something safe to reason over. | `sensors/` |
+| **Diagnostics** | Tools built *while debugging* to isolate hardware quirks, verify each stage, tune parameters, and quantify accuracy. | `diagnostics/` |
+| **Docs** | Measured evaluation results and the bring-up session log. | `docs/` |
 
 The diagnostics are not filler — each one answers a specific question that came up
 during bring-up (which camera is which? why is fps capped? is this calibration
-pair corrupt? is rectification actually correct? which StereoBM params work?).
-They form the evidence trail behind the pipeline's fixed constants.
+pair corrupt? is rectification actually correct? which StereoBM params work? how
+accurate is it really?). They form the evidence trail behind the pipeline's fixed
+constants.
+
+The `sensors/` layer exists because the deliverable is not a single distance
+reading — it is a **recording**: depth, inertial data, and video captured
+together, timestamped against one clock so they can be aligned afterwards.
 
 ---
 
@@ -83,6 +102,12 @@ They form the evidence trail behind the pipeline's fixed constants.
 | **`equalizeHist`** | depth (optional) | Diagnostic for L/R brightness mismatch suppressing matches. |
 | **Warmup-frame discard** | all capture | Absorbs a one-time ~300–400 ms USB stream-negotiation stall. |
 | **Threading experiment** | diagnostics | Tested (and rejected) the theory that Python serialization capped fps. |
+| **MPU-6500 over I²C** (`smbus2`) | `sensors/mpu6500.py` | 3-axis accel + gyro, burst-read 14 bytes in one transaction. Gyro zero-offset is calibrated and subtracted. |
+| **`picamera2` + H264Encoder** | `sensors/picam_record.py` | Pi Camera (OV5647) video, recorded independently of the stereo pair. |
+| **Shared session clock** | `sensors/sync_clock.py` | One wall clock every logger stamps against, so streams started from separate processes remain alignable. Records whether NTP was synced, since this board has no RTC. |
+| **Orientation guard** | `stereo_params.verify_orientation` | Compares valid-pixel counts with the feeds in both orders; aborts if the cameras are physically swapped. |
+| **Temporal-consistency outlier flagging** | `sensors/describe_session.py` | Marks the ~10% gross failures by deviation from a rolling median, corroborated by ROI sample count. |
+| **δ-threshold accuracy metrics** | `diagnostics/depth_metrics.py` | Standard depth-estimation statistics (MAE, RMSE, AbsRel, δ<1.25ⁿ) against a measured target. |
 
 ---
 
@@ -91,32 +116,53 @@ They form the evidence trail behind the pipeline's fixed constants.
 ```mermaid
 flowchart TB
     subgraph HW["Hardware"]
-        CAML["Left USB cam<br/>port 1.3"]
-        CAMR["Right USB cam<br/>port 1.2"]
+        CAML["Left USB cam<br/>port 1.2"]
+        CAMR["Right USB cam<br/>port 1.3"]
         HUB["Shared USB hub<br/>3f980000.usb"]
+        PICAM["Pi Camera OV5647<br/>CSI ribbon"]
+        IMU["MPU-6500<br/>I2C 0x68"]
         CAML --> HUB
         CAMR --> HUB
     end
 
-    subgraph PI["Raspberry Pi (OpenCV + NumPy, headless)"]
+    subgraph PI["Raspberry Pi Zero 2 W (headless)"]
         direction TB
         CAP["Stage 1<br/>Capture pairs<br/>(MJPEG, 352x288)"]
         CAL["Stage 2<br/>Calibrate + Rectify"]
         VER["Stage 3<br/>Verify rectification"]
         DEP["Stage 4<br/>Disparity -> Depth"]
-        CAP --> CAL --> VER --> DEP
+        REC["Stage 5<br/>record_session.py<br/>depth + IMU + video"]
+        DESC["Stage 6<br/>describe_session.py<br/>flag untrustworthy rows"]
+        CAP --> CAL --> VER --> DEP --> REC --> DESC
     end
 
     HUB --> CAP
+    HUB --> REC
+    PICAM --> REC
+    IMU --> REC
+    CLK["sync_clock.py<br/>one shared wall clock"] -.-> REC
     CAL -->|stereo_calibration.npz| VER
     CAL -->|remap tables + Q| DEP
-    DEP --> OUT[("Distance in cm<br/>+ error vs ground truth")]
+    CAL -->|remap tables + Q| REC
+    DEP --> OUT1[("Distance in m<br/>+ error vs ground truth")]
+    DESC --> OUT2[("~/sessions/&lt;timestamp&gt;/<br/>log + video + summary")]
 
-    style OUT fill:#2d6a4f,color:#fff
+    style OUT1 fill:#2d6a4f,color:#fff
+    style OUT2 fill:#2d6a4f,color:#fff
+    style CLK fill:#457b9d,color:#fff
 ```
 
-The calibration model (`stereo_calibration.npz`) is the hub artifact: Stage 2
-produces it once, and Stages 3 and 4 consume it every run.
+Two hub artifacts:
+
+- **`stereo_calibration.npz`** — the geometric model. Stage 2 produces it once;
+  Stages 3, 4 and 5 consume it every run.
+- **`~/vie_session.json`** — the shared clock marker. Every logger stamps against
+  it, which is what makes an IMU sample and a video frame comparable after the
+  fact even when started from separate processes.
+
+Note the stereo pair and the Pi Camera serve different roles: the **webcams are
+never written to disk**, they only produce `depth_m` in memory. The Pi Camera
+records footage and nothing else.
 
 ---
 
@@ -126,24 +172,30 @@ produces it once, and Stages 3 and 4 consume it every run.
 flowchart TD
     START([Start]) --> ID["lr_identify.py<br/>Which camera is L / R?"]
     ID --> S1["capture_calibration_pairs.py<br/>Hold board in many poses"]
-    S1 --> Q1{">= 15 clean pairs?"}
+    S1 --> Q1{">= 20 clean pairs?"}
     Q1 -->|No| S1
     Q1 -->|Yes| S2["run_stereo_calibration.py<br/>calibrate + rectify"]
-    S2 --> Q2{"Stereo RMS < 1.0<br/>and baseline ~9.6cm?"}
+    S2 --> Q2{"Stereo RMS < 1.0<br/>and baseline ~= tape measure?"}
     Q2 -->|No| DIAG["diagnose_pairs.py + draw_corners.py<br/>find & drop bad pairs"]
     DIAG --> S1
     Q2 -->|Yes| S3["rectify_check.py<br/>fresh pair + overlay"]
-    S3 --> Q3{"measure_vertical_offset.py<br/>mean |offset| ~ 0 px?"}
+    S3 --> Q3{"measure_vertical_offset.py<br/>mean |offset| small?"}
     Q3 -->|No| DIAG
     Q3 -->|Yes| S4["disparity_test.py KNOWN_CM<br/>measure depth"]
-    S4 --> Q4{"Error acceptable?"}
+    S4 --> Q4{"depth_metrics.py<br/>error acceptable?"}
     Q4 -->|No| TUNE["stereobm_sweep.py<br/>reanalyze_depth.py<br/>tune params / ROI"]
     TUNE --> S4
-    Q4 -->|Yes| DONE([Calibrated depth camera])
+    Q4 -->|Yes| S5["sync_clock.py --start<br/>record_session.py<br/>depth + IMU + video"]
+    S5 --> S6["summary.txt written automatically<br/>(describe_session.py)"]
+    S6 --> DONE([Recorded, aligned, annotated session])
 
     style DONE fill:#2d6a4f,color:#fff
     style START fill:#1d3557,color:#fff
 ```
+
+The baseline check at Stage 2 is deliberately against a **tape measurement**, not
+a fixed number: a plausible RMS with an implausible baseline means the solve
+converged on the wrong geometry, and RMS alone will not tell you.
 
 ---
 
@@ -165,11 +217,24 @@ flowchart LR
 
     NPZ -->|reads| S4["Stage 4<br/>disparity_test.py"]
     CAMS --> S4
-    S4 -->|writes| OUT[/"disparity_map.png<br/>+ distance in cm"/]
+    S4 -->|writes| OUT[/"disparity_map.png<br/>+ distance in m"/]
+
+    NPZ -->|reads| S5["Stage 5<br/>record_session.py"]
+    CAMS --> S5
+    IMU[["MPU-6500"]] --> S5
+    PICAM[["Pi Camera"]] --> S5
+    CLK[/"vie_session.json<br/>(shared clock)"/] -->|reads| S5
+    S5 -->|writes| RUN[/"~/sessions/&lt;timestamp&gt;/<br/>depth_imu_log.csv<br/>clip.h264<br/>summary.txt"/]
 
     style NPZ fill:#e76f51,color:#fff
+    style CLK fill:#457b9d,color:#fff
     style OUT fill:#2d6a4f,color:#fff
+    style RUN fill:#2d6a4f,color:#fff
 ```
+
+Every Stage 5 run gets its **own timestamped folder**, so a second run cannot
+overwrite the first, and the raw log, the video and the interpretation stay
+together as one unit.
 
 ---
 
@@ -201,10 +266,12 @@ and `docs/session_log_summary.txt`; the essentials:
    was to pass the matrices and distortion coeffs exactly as `calibrateCamera`
    returned them.
 
-5. **Depth honesty: 0.3–2 m only.**
-   Depth error grows as `Z² / (f·B)`. With a ~9.6 cm baseline, beyond ~2 m the
-   error balloons — tuning for 3–4 m would just be fitting noise. The code refuses
-   to pretend otherwise.
+5. **Depth honesty: range is set by baseline, not by tuning.**
+   Depth error grows as `Z² / (f·B)`. At the original ~9.6 cm baseline the
+   trustworthy band was 0.3–2 m, and 15 m was *physically* unreachable (2.5 px
+   of disparity). Widening to 73.6 cm moves the band outward — 15 m now yields
+   19.6 px — at the cost of a ~0.9 m near limit where the two fields of view
+   stop overlapping. No amount of parameter tuning substitutes for baseline.
 
 6. **Textured targets only.**
    Block matching needs local texture. Blank walls and the (repetitive) chessboard
@@ -229,22 +296,105 @@ and `docs/session_log_summary.txt`; the essentials:
    verifies alignment a *different* way (ORB features + RANSAC), because a
    repetitive chessboard causes many false matches that RANSAC must reject.
 
+10. **`numDisparities` has an upper bound, not just a lower one.**
+    It sets the *near* limit (`Z_min = f·B / numDisparities`), so the instinct is
+    to raise it. But StereoBM cannot compute disparity in the leftmost
+    `numDisparities` columns. At 256 on a 352 px-wide frame, the valid region
+    started at x = 256 — putting the frame **centre** (x = 176) inside the dead
+    zone, so the centred ROI returned zero samples regardless of the scene.
+    Capped at 128 (< 176). The far end is unaffected either way.
+
+11. **Fail fast on swapped cameras.**
+    `LEFT_DEV`/`RIGHT_DEV` are keyed to USB *ports*, so remounting the cameras
+    swaps them with no error. StereoBM searches positive disparity only, so a
+    swapped pair matches almost nothing yet still emits numbers — it looks like
+    bad depth, not like a wiring fault. `verify_orientation()` compares valid-pixel
+    counts in both feed orders at startup and aborts. On the real fault the
+    difference was 12× (0.26% vs 3.19%).
+
+12. **Record clock provenance instead of trusting the clock.**
+    This board has no RTC. Without a network at boot the kernel resumes time from
+    last shutdown, so `time.time()` returns a plausible but wrong epoch, silently.
+    Unfixable in software — so the session file records `ntp_synchronized`, and
+    every log carries whether its absolute timestamps can be trusted.
+    `elapsed_s` is valid regardless.
+
+13. **Sample the IMU next to the frame, not after the matcher.**
+    Reading the IMU after the ~140 ms StereoBM pass left every sample ~200 ms
+    adrift from its frame. This was invisible until `imu_frame_dt_ms` was
+    recorded per row; reordering cut mean skew to 46 ms. *Instrument the thing
+    you assume is fine.*
+
+14. **Calibrate the gyro zero-offset.**
+    At rest the gyro reads +1.86 °/s on Y — a stable bias, not noise. Harmless
+    for instantaneous rates, but ~111° of phantom rotation per minute if
+    integrated for orientation. Measured over 500 stationary samples and
+    subtracted on every read.
+
+15. **Ship the interpretation with the data.**
+    ~10% of depth readings are gross failures reading ~2× too far, and
+    `depth_valid_pct` does **not** separate them from good rows. Handed the raw
+    CSV, any reader narrates those spikes as real events. Every run therefore
+    writes `summary.txt` automatically, flagging suspect rows and stating the
+    rig's measured limits inline. Suspect rows are **flagged, never deleted** —
+    a genuinely fast-approaching object would deviate too, which is why IMU
+    motion state is printed alongside each flag.
+
+16. **Two negative results, kept on the record.**
+    - **WLS filtering made things worse.** It propagates from confident anchors
+      and needs a dense input; at ~1% density it had nothing to propagate from
+      and collapsed disparity to 0.1–15.8 px (from 25–127 px). Still available
+      via `--wls`, but off.
+    - **Locking exposure made things worse.** Fixed exposure removed gross
+      failures but cut density 1.58% → 0.69%, and a later run under changed
+      ambient light collapsed to 0.19%. Auto-exposure is doing real work; it
+      was restored, and the rig's best recorded results came after.
+
 ---
 
 ## 8. Depth accuracy model
 
 ```mermaid
 flowchart LR
-    A["Baseline B ~ 9.6 cm"] --> M
-    B["Focal length f (px)<br/>from calibration"] --> M
+    A["Baseline B = 73.56 cm"] --> M
+    B["Focal length f = 398.68 px<br/>from calibration"] --> M
     C["Disparity d (px)<br/>from StereoBM"] --> M
     M["depth Z = f·B / d"] --> E["error grows as Z² / (f·B)"]
-    E --> R{{"Trustworthy: 0.3–2 m<br/>Noise: > 2 m"}}
+    E --> R{{"Near limit ~0.9 m (FOV overlap)<br/>~2.3 m (numDisparities=128)<br/>Far: usable to ~15 m"}}
     style R fill:#e9c46a,color:#000
 ```
 
-The takeaway: with a small baseline, **precision is a function of distance**. This
-rig is deliberately scoped to the range where it can be honest.
+With `f·B = 293.3`, the **theoretical** resolution (1 px of disparity error):
+
+| Range | Disparity | ΔZ @ 1 px | Relative |
+|---|---:|---:|---:|
+| 2 m | 146.7 px | 0.01 m | 0.7 % |
+| 5 m | 58.7 px | 0.09 m | 1.7 % |
+| 10 m | 29.3 px | 0.34 m | 3.4 % |
+| 15 m | 19.6 px | 0.77 m | 5.1 % |
+| 20 m | 14.7 px | 1.36 m | 6.8 % |
+
+**Measured** at a tape-measured 260 cm, 15 trials (`diagnostics/depth_metrics.py`):
+
+| Metric | Value |
+|---|---|
+| Mean signed error | −17.3 cm (**−6.7 %**) |
+| MAE / RMSE | 17.3 cm / 18.4 cm |
+| AbsRel | 0.067 |
+| Inter-trial σ (CoV) | 6.1 cm (**2.5 %**) |
+| δ < 1.25 | 100 % |
+
+Two honest caveats:
+
+- The **−6.7 % low bias is systematic**, traced to 2.10 px residual epipolar
+  offset from mechanical mount non-coplanarity. It is deliberately *not*
+  corrected by a scale factor — that would mask the cause and would not survive
+  a re-mount.
+- The table above is analytic beyond 2.6 m. **Only 260 cm has been empirically
+  validated**; the 15 m claim rests on the disparity budget, not on measurement.
+
+The takeaway: **precision is a function of distance**, and the honest scope is
+the range where the rig has actually been tested.
 
 ---
 
@@ -260,8 +410,21 @@ Profiled on the Pi (424 MB total RAM), each stage run in isolation. Peak RSS:
 | First `findChessboardCornersSB` call | ~30 MB | one-time scratch; **does not scale with image count** |
 | Entire calibration solve | **~0 MB** | 30 views of corner data is 39 KB |
 
-**Stage totals:** calibration **134.1 MB** (121.8 MB with `--low-mem`),
-depth **~103 MB**, depth + WLS **113.4 MB**.
+**Stage totals**, re-measured across the full pipeline (peak RSS of 424 MB total):
+
+| Stage | Peak RSS | Min system available |
+|---|---:|---:|
+| Stage 2 — calibration (39 pairs) | **132.2 MB** | 255.4 MB |
+| Stage 3 — rectify_check | 106.8 MB | 277.2 MB |
+| Stage 4 — disparity_test | 108.2 MB | 272.5 MB |
+| Stage 4 — with `--wls` | 107.0 MB | 276.3 MB |
+| Stage 5 — depth + IMU (no video) | 112.8 MB | 274.9 MB |
+| **Stage 5 — depth + IMU + video** | **130.0 MB** | 204.8 MB |
+| Stage 6 — describe_session | 10.6 MB | 301.4 MB |
+
+**Swap was never touched** (6 MB before and after) — the real test on a 424 MB
+board. Running the H.264 encoder concurrently with stereo matching costs only
+~17 MB, and `describe_session.py` is nearly free because it imports no OpenCV.
 
 ### Where the time goes
 
