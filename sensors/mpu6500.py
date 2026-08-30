@@ -120,8 +120,11 @@ def main():
                 loop_t0 = sync_clock.now()
                 ax, ay, az, gx, gy, gz = imu.read()
                 ts = sync_clock.now()
+                # 3 decimals: the sensor's own resolution (1/16384 g,
+                # 1/131 deg/s per LSB) doesn't support more than that.
                 writer.writerow([f"{ts:.6f}", f"{sync_clock.elapsed(session):.6f}",
-                                  ax, ay, az, gx, gy, gz])
+                                  f"{ax:.3f}", f"{ay:.3f}", f"{az:.3f}",
+                                  f"{gx:.3f}", f"{gy:.3f}", f"{gz:.3f}"])
                 count += 1
                 sleep_left = period - (sync_clock.now() - loop_t0)
                 if sleep_left > 0:

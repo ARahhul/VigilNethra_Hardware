@@ -157,9 +157,15 @@ def main():
                 ax, ay, az, gx, gy, gz = imu.read()
                 ts = sync_clock.now()
 
+                # 3 decimal places on IMU fields: the MPU-6500 is not more
+                # precise than that (see mpu6500.py's ACCEL_SCALE/GYRO_SCALE
+                # -- 1/16384 g and 1/131 deg/s per LSB), so the raw Python
+                # float's 8-9 trailing digits were noise, not signal.
                 writer.writerow([f"{ts:.6f}", f"{sync_clock.elapsed(session):.6f}",
                                   "" if depth_m is None else f"{depth_m:.3f}",
-                                  f"{valid_pct:.1f}", ax, ay, az, gx, gy, gz])
+                                  f"{valid_pct:.1f}",
+                                  f"{ax:.3f}", f"{ay:.3f}", f"{az:.3f}",
+                                  f"{gx:.3f}", f"{gy:.3f}", f"{gz:.3f}"])
                 rows_written += 1
 
                 sleep_left = period - (sync_clock.now() - loop_t0)
