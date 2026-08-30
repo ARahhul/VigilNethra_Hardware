@@ -78,14 +78,17 @@ if "--low-mem" in sys.argv:
     cv2.setNumThreads(1)
 
 # --- confirmed board parameters (must match capture script) ---
-BOARD_COLS = 8
-BOARD_ROWS = 6
-SQUARE_SIZE = 0.02667  # meters, ruler-measured
+# 5x4 inner corners / 26mm squares, displayed full-screen on a 10.2in iPad --
+# shrunk from the original 8x6/26.67mm printed board once the baseline
+# widened to ~75-80cm (see capture_calibration_pairs.py for why).
+BOARD_COLS = 5
+BOARD_ROWS = 4
+SQUARE_SIZE = 0.026  # meters, ruler-measured off the iPad screen
 
 IN_DIR = "calib_pairs"
 OUT_NPZ = "stereo_calibration.npz"
-MIN_PAIRS_FOR_WARNING = 15  # below this, warn -- calibration may be unstable
-MIN_PAIRS_FLOOR = 12        # never let outlier rejection drop below this
+MIN_PAIRS_FOR_WARNING = 20  # fewer corners/view now -- lean on more views to compensate
+MIN_PAIRS_FLOOR = 15        # never let outlier rejection drop below this
 MIN_IMPROVE = 0.01          # stop dropping once stereo RMS gains < this per step
 
 # Kept at the reference repo's (30, 1e-3) after measuring the alternative.

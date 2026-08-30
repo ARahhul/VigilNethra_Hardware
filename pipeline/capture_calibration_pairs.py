@@ -7,9 +7,16 @@ automatically the moment both cameras cleanly detect the full board, with a
 cooldown so the same physical pose isn't saved multiple times while you're
 still holding the board in one place.
 
-Confirmed board: 9x7 squares -> 8x6 inner corners (48 points/image).
-Confirmed square size: 1.05in = 26.67mm, measured with a ruler on the actual
-printout (not assumed from the PDF).
+Confirmed board: 6x5 squares -> 5x4 inner corners (20 points/image), displayed
+full-screen on an iPad (7th/8th/9th gen, 10.2in, 2160x1620 @264ppi -- all
+three share this panel). Chosen this small after the baseline widened to
+~75-80cm: at the ~1.0-1.5m distance needed for both cameras' fields of view
+to overlap at that baseline, the original 9x7 printed board's squares would
+be a few pixels wide and undetectable, so the grid was shrunk to keep squares
+large even though that means fewer corners per view (compensate by capturing
+more pairs).
+Confirmed square size: 26mm, measured with a ruler directly off the iPad
+screen (not assumed from the display's rated PPI).
 
 Run on the Pi:
     python3 capture_calibration_pairs.py
@@ -24,16 +31,17 @@ import time
 import cv2
 
 # --- confirmed board parameters ---
-BOARD_COLS = 8   # inner corners, horizontal
-BOARD_ROWS = 6   # inner corners, vertical
-SQUARE_SIZE_M = 0.02667  # 1.05in measured with ruler -> meters
+BOARD_COLS = 5   # inner corners, horizontal
+BOARD_ROWS = 4   # inner corners, vertical
+SQUARE_SIZE_M = 0.026  # measured with ruler off the iPad screen -> meters
 
 # --- confirmed L/R device mapping (from cover-lens test) ---
 LEFT_DEV  = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
 RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0"
 
 WIDTH, HEIGHT = 352, 288
-TARGET_PAIRS = 30          # stop automatically once this many are saved
+TARGET_PAIRS = 40          # more views than before -- compensates for fewer
+                           # corners/view (20 vs the old board's 48)
 WARMUP_FRAMES = 10         # absorb the known ~300-400ms startup USB reset
 COOLDOWN_SECONDS = 1.5     # min gap between saves, so one pose = one save
 OUT_DIR = "calib_pairs"

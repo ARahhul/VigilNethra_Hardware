@@ -141,8 +141,20 @@ across processes — see `sensors/mpu6500.py` and `sensors/picam_record.py`.
 | Compute | Raspberry Pi (armv7l, Debian/Raspbian, kernel 6.18.x) |
 | Cameras | 2× identical USB (UVC) webcams, MJPEG-capable |
 | USB | Both cameras on the same USB hub (root device `3f980000.usb`) |
-| Baseline | ~**9.6 cm** between the two lens centres (measured) |
-| Calibration target | Printed chessboard, **9×7 squares → 8×6 inner corners**, **26.67 mm** (1.05 in) square size |
+| Baseline | ~**9.6 cm** (original), being widened to **~75-80 cm** for longer-range depth — see note below |
+| Calibration target | Chessboard displayed full-screen on a 10.2in iPad (7th/8th/9th gen share this panel), **6×5 squares → 5×4 inner corners**, **26 mm** square size (ruler-measured off the screen) |
+
+> **Why the baseline is changing:** `disparity(px) = focal_length(px) × baseline / distance`.
+> At the original ~9.6cm baseline, a 15m-distant object produces well under
+> 1px of disparity — physically unresolvable, not a tuning problem. Widening
+> to ~75-80cm brings 15m back into a workable ~20px of disparity, at the cost
+> of a much smaller close-range overlap zone: both cameras' fields of view
+> only fully overlap past **~0.9m**, which is why the calibration target
+> shrank (a printed board's squares would be unreadably small at that
+> distance) — see `pipeline/capture_calibration_pairs.py`'s docstring.
+> **The old `stereo_calibration.npz` is invalid the moment the cameras move**
+> — Stage 1+2 must be re-run at the new spacing before Stage 4 depth numbers
+> mean anything again.
 
 **Confirmed camera → port mapping** (verified by covering one lens and watching brightness — see `diagnostics/lr_identify.py`):
 
