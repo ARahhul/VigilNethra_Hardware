@@ -12,87 +12,17 @@ capture chessboard pairs  ->  calibrate + rectify  ->  verify alignment  ->  mea
 ```
 
 > **Documentation map**
-> - **README.md** (this file) — hardware, install, and how to run each stage.
+> - **README.md** (this file) — how to run each stage, hardware, and install.
 > - **[PRINCIPLES.md](PRINCIPLES.md)** — the *what* and *why*: the theory, tools, and methods, with flowcharts and block diagrams.
 > - **[PROJECT_EXPLAINED.md](PROJECT_EXPLAINED.md)** — a full, line-by-line walkthrough of every script and decision, with diagrams.
 
 ---
 
-## 1. Hardware
+## Quick start — running the pipeline
 
-| Item | Detail |
-|------|--------|
-| Compute | Raspberry Pi (armv7l, Debian/Raspbian, kernel 6.18.x) |
-| Cameras | 2× identical USB (UVC) webcams, MJPEG-capable |
-| USB | Both cameras on the same USB hub (root device `3f980000.usb`) |
-| Baseline | ~**9.6 cm** between the two lens centres (measured) |
-| Calibration target | Printed chessboard, **9×7 squares → 8×6 inner corners**, **26.67 mm** (1.05 in) square size |
-
-**Confirmed camera → port mapping** (verified by covering one lens and watching brightness — see `diagnostics/lr_identify.py`):
-
-| Role | USB hub port | Device path |
-|------|--------------|-------------|
-| **LEFT** | 1.3 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0` |
-| **RIGHT** | 1.2 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0` |
-
-> ⚠️ The device paths are **hardcoded** in every script. They are keyed to the
-> *physical USB port*, not the camera, so they stay stable across reboots — **but
-> if you move a camera to a different port, you must re-run `lr_identify.py` and
-> update the paths.**
-
----
-
-## 2. Software setup
-
-The pipeline runs **on the Pi**, headless, over SSH (no display required).
-
-### 2.1 System packages
-
-```bash
-sudo apt update
-sudo apt install -y python3 python3-pip python3-opencv v4l-utils
-```
-
-`v4l-utils` gives you `v4l2-ctl` for inspecting what resolutions/formats the
-cameras actually support.
-
-### 2.2 Python packages
-
-OpenCV and NumPy are the only two dependencies. If you prefer pip over the apt
-OpenCV build:
-
-```bash
-pip3 install numpy opencv-python
-```
-
-Verify OpenCV can see the cameras:
-
-```bash
-v4l2-ctl --list-devices
-v4l2-ctl -d /dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0 --list-formats-ext
-```
-
-> **Resolution note:** 320×240 is *not* a supported discrete MJPEG size on these
-> cameras. The project standardised on **352×288** (nearest 4:3 match). Keep this
-> consistent across capture and depth stages — calibration intrinsics are tied to
-> the resolution they were computed at.
-
-### 2.3 Get the code onto the Pi
-
-This repo holds the archived copy. To deploy to the Pi, copy the pipeline scripts
-into the home directory (they expect to run from a directory that also contains
-`calib_pairs/` and `stereo_calibration.npz`):
-
-```bash
-scp pipeline/*.py diagnostics/*.py diagnostics/*.sh vie@<pi-ip>:~/
-```
-
----
-
-## 3. Running the pipeline
-
-Run these **in order**, from the Pi home directory. Each stage produces the input
-the next stage needs.
+Everything runs **on the Pi**, headless over SSH, from the home directory (see
+[Software setup](#2-software-setup) below to get there first). Run these stages
+**in order** — each one produces the input the next stage needs.
 
 ### Stage 0 (once) — identify which camera is which
 
@@ -173,18 +103,114 @@ python3 reanalyze_depth.py 80   # re-measure the last pair over several candidat
 
 ---
 
+## 1. Hardware
+
+| Item | Detail |
+|------|--------|
+| Compute | Raspberry Pi (armv7l, Debian/Raspbian, kernel 6.18.x) |
+| Cameras | 2× identical USB (UVC) webcams, MJPEG-capable |
+| USB | Both cameras on the same USB hub (root device `3f980000.usb`) |
+| Baseline | ~**9.6 cm** between the two lens centres (measured) |
+| Calibration target | Printed chessboard, **9×7 squares → 8×6 inner corners**, **26.67 mm** (1.05 in) square size |
+
+**Confirmed camera → port mapping** (verified by covering one lens and watching brightness — see `diagnostics/lr_identify.py`):
+
+| Role | USB hub port | Device path |
+|------|--------------|-------------|
+| **LEFT** | 1.3 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0` |
+| **RIGHT** | 1.2 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0` |
+
+> ⚠️ The device paths are **hardcoded** in every script. They are keyed to the
+> *physical USB port*, not the camera, so they stay stable across reboots — **but
+> if you move a camera to a different port, you must re-run `lr_identify.py` and
+> update the paths.**
+
+---
+
+## 2. Software setup
+
+The pipeline runs **on the Pi**, headless, over SSH (no display required).
+
+### 2.1 System packages
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-pip python3-opencv v4l-utils
+```
+
+`v4l-utils` gives you `v4l2-ctl` for inspecting what resolutions/formats the
+cameras actually support.
+
+### 2.2 Python packages
+
+OpenCV and NumPy are the only two dependencies. If you prefer pip over the apt
+OpenCV build:
+
+```bash
+pip3 install numpy opencv-python
+```
+
+Verify OpenCV can see the cameras:
+
+```bash
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0 --list-formats-ext
+```
+
+> **Resolution note:** 320×240 is *not* a supported discrete MJPEG size on these
+> cameras. The project standardised on **352×288** (nearest 4:3 match). Keep this
+> consistent across capture and depth stages — calibration intrinsics are tied to
+> the resolution they were computed at.
+
+### 2.3 Get the code onto the Pi
+
+This repo holds the archived copy. To deploy to the Pi, copy the pipeline scripts
+into the home directory (they expect to run from a directory that also contains
+`calib_pairs/` and `stereo_calibration.npz`):
+
+```bash
+scp pipeline/*.py diagnostics/*.py diagnostics/*.sh vie@<pi-ip>:~/
+```
+
+---
+
+## 3. Principles this project follows
+
+The full theory (with diagrams) lives in [PRINCIPLES.md](PRINCIPLES.md); the
+short version, as it shows up in the code:
+
+- **Single source of truth for tuning.** StereoBM settings and the disparity→depth
+  math live in one place (`pipeline/stereo_params.py`) and every script imports
+  them, so a diagnostic tool can never quietly drift from what the real pipeline
+  runs.
+- **Measure, don't assume.** Camera ports, baseline, square size, and the
+  0.3–2 m usable depth range are all *measured* values, not datasheet guesses —
+  see `docs/session_log_summary.txt` for the raw findings behind them.
+- **Headless-first.** No `imshow`/GUI dependency anywhere — every diagnostic
+  writes annotated images to disk instead, because the Pi is only ever reached
+  over SSH.
+- **Reject bad data before it costs you a re-shoot.** Calibration scores every
+  view's own reprojection error and drops the worst outliers automatically,
+  rather than silently averaging in a bad chessboard pose.
+- **Every non-default knob has a measured reason.** Thread counts, filter
+  toggles, and memory trade-offs (e.g. `--low-mem`, `--wls`) are opt-in flags
+  backed by numbers in the script docstrings, not defaults changed on a hunch.
+
+---
+
 ## 4. Folder layout
 
 ```
 Hardware/
-├── README.md                    <- this file (setup + run)
+├── README.md                    <- this file (run steps first, then setup)
 ├── PRINCIPLES.md                <- theory, tools, methods, diagrams
 ├── PROJECT_EXPLAINED.md         <- full detailed walkthrough
 ├── pipeline/                    <- the 4 core stages, run in order
 │   ├── capture_calibration_pairs.py   (Stage 1)
 │   ├── run_stereo_calibration.py      (Stage 2)
 │   ├── rectify_check.py               (Stage 3)
-│   └── disparity_test.py              (Stage 4)
+│   ├── disparity_test.py              (Stage 4)
+│   └── stereo_params.py               (shared matcher config + depth math)
 ├── diagnostics/                 <- exploratory + verification tools
 │   ├── lr_identify.py                 (which camera is which)
 │   ├── dual_capture_test.py           (fps / inter-camera skew)
