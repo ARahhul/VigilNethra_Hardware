@@ -132,6 +132,57 @@ For sync verification (not everyday use) — logging the IMU or the Pi Camera
 frame-by-frame on their own, to prove the shared clock lines samples up
 across processes — see `sensors/mpu6500.py` and `sensors/picam_record.py`.
 
+### Stage 6 — make a log safe to hand to an LLM (or a human)
+
+**Do not feed `depth_imu_log.csv` to an LLM raw.** About 10% of depth rows
+are gross failures reading ~2x too far, and `depth_valid_pct` does *not*
+flag them — a failed row and a good row both sit near 0.5–1.0% coverage.
+A reader that does not know this will narrate those spikes as real events
+("the object jumped to 6.9m") that never happened.
+
+```bash
+python3 describe_session.py depth_imu_log.csv
+```
+
+This produces a plain-text account that flags suspect rows by temporal
+consistency (good readings repeat to ~3%; failures land 2x away), reports
+rig motion from the IMU, and states the rig's measured limitations inline
+so they travel with the data instead of being assumed:
+
+```
+Depth readings    : 88 usable, 11 suspect, 0 missing
+  Distance ... stayed around 2.6m     (range 2.3m–2.6m, std 0.05m)
+  stationary  99 rows (100%)
+SUSPECT READINGS (do NOT narrate these as real events)
+  t=  20.6s  read 6.9m  while neighbours were ~2.6m  [motion: stationary]
+```
+
+Suspect rows are **flagged, never deleted** — a genuinely fast-approaching
+object would also deviate, which is why IMU motion state is printed
+alongside each flag so the difference is judgeable.
+
+### Measured performance
+
+From `diagnostics/depth_metrics.py` (20 trials against a ruler-measured
+260cm target), reported honestly as two populations because they behave
+differently:
+
+| | All readings | Excluding gross failures |
+|---|---|---|
+| Mean signed error | +4.9% *(cancellation artefact)* | **−7.5%** |
+| RMSE | 97.8 cm | **20.5 cm** |
+| AbsRel | 0.184 | **0.075** |
+| Spread (CoV) | 35.5% | **2.7%** |
+| δ < 1.25 | 90.0% | **100%** |
+
+Read the right-hand column as "what this rig does when it works", and the
+10% failure rate as the reason both columns are shown. The −7.5% bias is a
+known systematic offset from 2.10px residual rectification error (see
+`pipeline/stereo_params.py`); it is deliberately not corrected by a fudge
+factor. Temporal median filtering was tested and does **not** fix the
+failures — they persist across consecutive frames, so they are
+scene-dependent rather than sporadic noise.
+
 ---
 
 ## 1. Hardware
