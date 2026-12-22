@@ -6,6 +6,7 @@
 Starts by itself at boot (crontab: @reboot). Python's standard library only.
 
   /          every recording, with a player and two download buttons
+  /recordings.json   the same list for the VigilNetra website
   /board     the checkerboard for calibrating the cameras, full screen. While
              capture_calibration_pairs.py runs, it also shows what to do next
   /dots      a random pattern, a good target for checking distances
@@ -166,6 +167,20 @@ sensor log.</p>
 {"".join(parts)}
 <footer>{free:.0f} GB free on the Pi. <a href="/board">Checkerboard</a> and
 <a href="/dots">distance target</a> for calibration.</footer>""")
+
+
+def recordings_json():
+    """The list the VigilNetra website shows under "Connect to Raspberry Pi"."""
+    out = []
+    for name, s, sizes, busy in recordings():
+        ready = s is not None and "video.mp4" in sizes
+        s = s or {}
+        out.append({"name": name, "ready": ready, "busy": busy and not ready,
+                    "duration_s": s.get("duration_s"), "hits": s.get("hits") or [],
+                    "imu_samples": s.get("imu_samples") or 0, "gps_samples": s.get("gps_samples") or 0,
+                    "depth_readings": (s.get("depth") or {}).get("readings") or 0,
+                    "files": sizes})
+    return json.dumps({"recordings": out}).encode()
 
 
 def page(head, body):
@@ -356,6 +371,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not parts:
                 return self.send_body(index_page())
+            if parts == ["recordings.json"]:
+                return self.send_body(recordings_json(), kind="application/json")
             if parts == ["board"]:
                 return self.send_body(BOARD)
             if parts == ["board", "status"]:
