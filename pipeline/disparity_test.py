@@ -44,7 +44,6 @@ import numpy as np
 import stereo_params as sp
 
 from rig_devices import LEFT_DEV, RIGHT_DEV  # port mapping lives in rig_devices.py
-WIDTH, HEIGHT = 352, 288
 WARMUP_FRAMES = 10
 
 # ROI (fraction of frame) to sample depth from -- centered, since we're
@@ -52,11 +51,11 @@ WARMUP_FRAMES = 10
 SAMPLE_FRAC = 0.15
 
 
-def open_cam(dev):
+def open_cam(dev, width, height):
     cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if not cap.isOpened():
         raise RuntimeError(f"failed to open {dev}")
@@ -65,8 +64,9 @@ def open_cam(dev):
 
 def capture_rectified_pair(calib):
     """Fresh synchronized pair, undistorted and rectified."""
-    left = open_cam(LEFT_DEV)
-    right = open_cam(RIGHT_DEV)
+    size = sp.calib_size(calib)
+    left = open_cam(LEFT_DEV, *size)
+    right = open_cam(RIGHT_DEV, *size)
 
     print(f"Warming up ({WARMUP_FRAMES} frames)...")
     for _ in range(WARMUP_FRAMES):
@@ -166,8 +166,8 @@ def main():
               "whether the L/R brightness mismatch is suppressing matches)")
 
     block_size = 15 if "--wide" in sys.argv else sp.BLOCK_SIZE
-    stereo = sp.make_matcher(block_size, filtered=filtered)
-    print(f"StereoBM: blockSize={block_size}, numDisparities={sp.NUM_DISPARITIES}, "
+    stereo = sp.make_matcher(block_size, filtered=filtered, width=gray_l.shape[1])
+    print(f"StereoBM: blockSize={block_size}, numDisparities={stereo.getNumDisparities()}, "
           f"post-filters={'on' if filtered else 'OFF (--raw)'}"
           f"{', WLS on' if use_wls else ''}")
 

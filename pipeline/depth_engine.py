@@ -185,6 +185,11 @@ class DepthEngine:
           "swapped"  they match only with left and right exchanged
           "unknown"  too little detail to tell
 
+        A webcam turned purely SIDEWAYS is not noticed: the rows still match. On
+        this rig (10.3 cm) one degree turns 0.51 m into 0.46 or 0.56 m, and it
+        gets worse with distance. So fix both webcams firmly, and check with a
+        tape after any knock (depth_correction.py measure).
+
         Whole pictures are compared at many row offsets. Matching single
         features was not reliable here: with a plant at 0.5 m it gave offsets
         of 0.2 to 3.6 px on an aligned rig, and could not tell when a webcam

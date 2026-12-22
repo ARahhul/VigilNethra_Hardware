@@ -38,7 +38,7 @@ Q = np.load("stereo_calibration.npz")["Q"]
 gray_l = cv2.cvtColor(cv2.imread("disparity_input_L.png"), cv2.COLOR_BGR2GRAY)
 gray_r = cv2.cvtColor(cv2.imread("disparity_input_R.png"), cv2.COLOR_BGR2GRAY)
 
-stereo = sp.make_matcher(filtered=filtered)
+stereo = sp.make_matcher(filtered=filtered, width=gray_l.shape[1])
 disp = sp.compute_disparity(gray_l, gray_r, stereo=stereo, use_wls=use_wls)
 depth_m = sp.depth_from_disparity(disp, Q)
 

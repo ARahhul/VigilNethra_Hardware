@@ -9,16 +9,15 @@ import cv2
 import numpy as np
 
 from rig_devices import LEFT_DEV, RIGHT_DEV  # port mapping lives in rig_devices.py
-WIDTH, HEIGHT = 352, 288
 WARMUP_FRAMES = 10
 LINE_SPACING = 25
 
 
-def open_cam(dev):
+def open_cam(dev, width, height):
     cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if not cap.isOpened():
         raise RuntimeError(f"failed to open {dev}")
@@ -38,8 +37,9 @@ def main():
     left_map1, left_map2 = calib["Left_Map1"], calib["Left_Map2"]
     right_map1, right_map2 = calib["Right_Map1"], calib["Right_Map2"]
 
-    left = open_cam(LEFT_DEV)
-    right = open_cam(RIGHT_DEV)
+    height, width = left_map1.shape[:2]
+    left = open_cam(LEFT_DEV, width, height)
+    right = open_cam(RIGHT_DEV, width, height)
 
     print(f"Warming up ({WARMUP_FRAMES} frames)...")
     for _ in range(WARMUP_FRAMES):

@@ -54,20 +54,28 @@ and download the recordings. To start it at boot, add this to `crontab -e`:
 ```
 
 **A distance is left out rather than guessed.** There is no reading when the
-surface is too plain or too close (under about 0.34 m), when the matches
-disagree, or when a webcam has moved since the calibration. Distances are not
-final yet: the webcams still need a checkerboard calibration at their new
-spacing.
+surface is too plain or too close (under about 0.3 m), when the matches
+disagree, or when the two pictures no longer line up row by row because a
+webcam has moved.
 
-Checks that need no hardware: `python3 test_incident.py`.
+**A webcam turned purely sideways is not noticed.** One degree changes a
+distance of 0.5 m by about 10%, and farther ones by more. Fix both webcams
+firmly, and check with a tape ([Stage 4](#stage-4--measure-depth)) after a knock.
+
+Distances are not final yet: the webcams still need the checkerboard
+calibration at their new spacing (Stages 1 to 4 below).
+
+Checks that need no hardware: `python3 test_incident.py` and
+`python3 test_calibration.py`.
 
 ---
 
 ## Quick start — running the pipeline
 
-> The stages below were written for the first, wide rig (webcams 73.6 cm apart,
-> 352×288). The steps are the same today; the distances and ranges they quote
-> are not. See [Hardware](#1-hardware) for the current rig.
+> Stages 1 and 2 and the tape check in Stage 4 are for the current rig (webcams
+> 10.3 cm apart, 640×480). The rest was written for the first, wide rig (73.6 cm,
+> 352×288): the steps are the same today, the distances and ranges it quotes are
+> not. See [Hardware](#1-hardware) for the current rig.
 
 Everything runs **on the Pi**, headless over SSH, from the home directory (see
 [Software setup](#2-software-setup) below to get there first). Run these stages
@@ -80,39 +88,48 @@ python3 lr_identify.py
 # Cover ONE lens when prompted; the port whose brightness drops is that lens.
 ```
 
-### Stage 1 — capture calibration pairs
+### Stage 1 — take the checkerboard pictures
 
-```bash
-python3 capture_calibration_pairs.py
-```
+1. Straighten both webcams and fix them for good. A calibration is only valid
+   until one of them moves.
+2. On a laptop with a flat screen, open `http://<pi-ip>:8080/board`, press
+   "Full screen" and turn the brightness up. If the page does not open, start it
+   on the Pi with `python3 pi_web.py`.
+3. See how the webcams point. This saves nothing:
 
-- Hold the chessboard in **many different poses** (angles, distances, positions
-  across the frame). A pair auto-saves the moment **both** cameras cleanly detect
-  the full board.
-- Saves to `./calib_pairs/chessboard-L{n}.png` / `chessboard-R{n}.png`.
-- Target **40 pairs** (the script stops there automatically). `Ctrl+C` to stop
-  early; below ~20 the calibration warns that it may be unstable.
+   ```bash
+   python3 capture_calibration_pairs.py --aim
+   ```
+
+4. Still in full screen, measure the line under the board in millimetres. A 1%
+   error here is a 1% error in every distance. Then start, with your own number:
+
+   ```bash
+   python3 capture_calibration_pairs.py --across-mm 242
+   ```
+
+The page now shows what to do next, what each webcam sees and how many pictures
+are saved. Move the rig or the laptop, then hold still until it beeps. It takes
+32 pictures, in about 5 minutes. `Ctrl+C` stops early. The pictures go to
+`./calib_pairs/`; an earlier set is moved aside first.
 
 ### Stage 2 — calibrate + rectify
 
 ```bash
-python3 run_stereo_calibration.py
+python3 run_stereo_calibration.py              # about 2.5 minutes on the Pi
+python3 run_stereo_calibration.py --dry-run    # only shows the result
 ```
 
-- Detects corners in every pair, runs per-camera then stereo calibration, and
-  computes the rectification maps.
-- Writes **`stereo_calibration.npz`** (intrinsics, extrinsics, rectification maps, Q matrix).
-- **Read the RMS output:** `< 0.5` good · `0.5–1.0` usable · `> 1.0` re-shoot.
-  It also prints the recovered baseline — it should be near your tape measurement
-  (~73.6 cm on this rig). A good RMS with a wrong baseline means the solve found
-  the wrong geometry.
+Works out both lenses, how the webcams sit, and how far the laptop screen is
+bent. Pairs that do not fit the others are left out, at most one in five. It
+writes **`stereo_calibration.npz`** (intrinsics, extrinsics, rectification maps,
+Q matrix) and keeps the previous one in `./archive/`.
 
-If calibration looks off, find the bad pair(s) before re-shooting everything:
-
-```bash
-python3 diagnose_pairs.py   # flags pairs with inconsistent L/R corner ordering
-python3 draw_corners.py     # visually annotates corner-0 and ordering on sample pairs
-```
+| Line in the result | What to look for |
+|------|--------|
+| `rows` | Under 0.3 px on average. More means a webcam moved or the board was not still |
+| `spacing` | Must agree with a ruler held between the two lenses (10.3 cm). If not, the line under the board was measured wrong |
+| `uncertainty` | The distance error to expect at 0.5, 1 and 2 m. It cannot see a wrong measurement of the board: the tape check in Stage 4 can |
 
 ### Stage 3 — verify rectification
 
@@ -132,6 +149,21 @@ python3 measure_vertical_offset.py   # ORB + RANSAC; mean vertical offset should
 ```
 
 ### Stage 4 — measure depth
+
+**Check against a tape**, after every calibration. Open
+`http://<pi-ip>:8080/dots` full screen on the laptop, put it square-on to the
+rig in the middle of the view, and measure from the front of the webcams to the
+screen:
+
+```bash
+python3 depth_correction.py measure --true 1.000   # repeat at 0.5, 0.75, 1.5 and 2 m
+python3 depth_correction.py fit
+```
+
+`fit` corrects what the calibration left behind, but only if that clearly helps
+at distances it was not given. Recordings use the correction by themselves.
+
+**A single test picture**, with the older StereoBM matcher:
 
 ```bash
 python3 disparity_test.py <known_distance_cm>
@@ -266,7 +298,7 @@ scene-dependent rather than sporadic noise.
 | Cameras | 2× identical USB (UVC) webcams, recorded at 640×480 as the JPEGs they send |
 | USB | Both cameras on the same USB hub (root device `3f980000.usb`) |
 | Baseline | **10.3 cm** between the lenses since 21 Dec 2026, to fit the toy car (73.6 cm in August, ~9.6 cm before that — see note below) |
-| Calibration target | Chessboard displayed full-screen on a 10.2in iPad (7th/8th/9th gen share this panel), **6×5 squares → 5×4 inner corners**, **26 mm** square size (ruler-measured off the screen) |
+| Calibration target | Checkerboard of **10×7 squares → 9×6 inner corners**, shown full screen on a flat laptop by the Pi's `/board` page and measured with a ruler each time (in August: 6×5 squares of 26 mm on a 10.2in iPad) |
 | Motion sensor | MPU-6500 at I²C address 0x68 (SDA pin 3, SCL pin 5) |
 | GPS | NEO-6M on the header UART, 9600 baud (GPS TX → pin 10, GPS RX → pin 8) |
 | Impact switches | One lever limit switch per side, COM to the GPIO and NO to ground. Front GPIO17 (pin 11) and back GPIO27 (pin 13) are wired; left GPIO22 (pin 15) and right GPIO23 (pin 16) are planned |
@@ -281,7 +313,7 @@ Pins and ports are set in one file, `sensors/hw_config.py`.
 > of a much smaller close-range overlap zone: both cameras' fields of view
 > only fully overlap past **~0.9m**, which is why the calibration target
 > shrank (a printed board's squares would be unreadably small at that
-> distance) — see `pipeline/capture_calibration_pairs.py`'s docstring.
+> distance).
 > **The old `stereo_calibration.npz` is invalid the moment the cameras move**
 > — Stage 1+2 must be re-run at the new spacing before Stage 4 depth numbers
 > mean anything again.
@@ -389,6 +421,7 @@ Hardware/
 ├── pipeline/                    <- the 4 core stages, run in order
 │   ├── capture_calibration_pairs.py   (Stage 1)
 │   ├── run_stereo_calibration.py      (Stage 2)
+│   ├── calib_board.py                 (finding the checkerboard, for Stages 1 and 2)
 │   ├── rectify_check.py               (Stage 3)
 │   ├── disparity_test.py              (Stage 4)
 │   ├── stereo_params.py               (shared matcher config + depth math)
@@ -406,8 +439,8 @@ Hardware/
 │   ├── dual_capture_test.py           (fps / inter-camera skew)
 │   ├── threaded_capture_test.py       (threaded capture experiment)
 │   ├── solo_capture_test.py           (single-camera fps baseline)
-│   ├── diagnose_pairs.py              (flag bad calibration pairs)
-│   ├── draw_corners.py                (visualise corner detection)
+│   ├── diagnose_pairs.py              (flag bad calibration pairs, older 9×7 board)
+│   ├── draw_corners.py                (visualise corner detection, older 9×7 board)
 │   ├── measure_vertical_offset.py     (quantify rectification quality)
 │   ├── stereobm_sweep.py              (StereoBM parameter sweep)
 │   ├── reanalyze_depth.py             (re-measure depth over ROIs)
@@ -427,6 +460,7 @@ Hardware/
 ├── web/
 │   └── pi_web.py                      (watch and download recordings over Wi-Fi)
 ├── tests/
+│   ├── test_calibration.py            (calibration tools and webcam pairing, no hardware needed)
 │   └── test_incident.py               (recorder, exporter and page, no hardware needed)
 └── docs/
     └── session_log_summary.txt        (Pi diagnostics findings, 2026-08-19)
@@ -444,6 +478,7 @@ Hardware/
 |---------|--------------------|
 | `failed to open <dev>` | Wrong device path, or camera on a different port — re-run `lr_identify.py`. |
 | First frame stalls ~300–400 ms | Known one-time USB stream-negotiation reset. All scripts discard the first 10 warmup frames to absorb it. |
-| Calibration RMS huge / baseline absurd (e.g. 88 cm) | A bad pair with flipped corner order, or too few pairs. Run `diagnose_pairs.py`, drop suspects, re-shoot. |
+| Calibration warns about the spacing | The line under the board was measured wrong, or not in full screen. Measure again and repeat Stage 1. |
+| Calibration warns about the rows | A webcam moved between two pictures, or the board was not still. Fix both webcams and repeat Stage 1. |
 | Depth "No valid samples" | Object untextured, out of the 0.3–2 m range, or not centred. Use a textured target; try `reanalyze_depth.py`. |
 | Low fps (~8–14) | Known, not yet root-caused (see `docs/session_log_summary.txt`). Irrelevant for static calibration; revisit for real-time depth. |

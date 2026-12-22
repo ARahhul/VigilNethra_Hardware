@@ -51,7 +51,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 import stereo_params as sp  # noqa: E402
 
 from rig_devices import LEFT_DEV, RIGHT_DEV  # port mapping lives in rig_devices.py
-WIDTH, HEIGHT = 352, 288
 WARMUP_FRAMES = 10
 SAMPLE_FRAC = 0.15
 
@@ -62,11 +61,11 @@ SAMPLE_FRAC = 0.15
 GROSS_FAILURE_FACTOR = 2.0
 
 
-def open_cam(dev):
+def open_cam(dev, width, height):
     cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if not cap.isOpened():
         raise RuntimeError(f"failed to open {dev}")
@@ -138,10 +137,11 @@ def main():
     gt = args.ground_truth_cm
     calib = np.load(args.calib)
     Q = calib["Q"]
-    stereo = sp.make_matcher(filtered=not args.raw)
+    size = sp.calib_size(calib)
+    stereo = sp.make_matcher(filtered=not args.raw, width=size[0])
 
-    left = open_cam(LEFT_DEV)
-    right = open_cam(RIGHT_DEV)
+    left = open_cam(LEFT_DEV, *size)
+    right = open_cam(RIGHT_DEV, *size)
     for _ in range(WARMUP_FRAMES):
         left.grab()
         right.grab()

@@ -65,7 +65,7 @@ for name, cfg in configs:
     filtered = cfg.pop("filtered", True)
     use_wls = cfg.pop("wls", False)
 
-    stereo = sp.make_matcher(block, filtered=filtered, **cfg)
+    stereo = sp.make_matcher(block, filtered=filtered, width=gray_l.shape[1], **cfg)
     disp = sp.compute_disparity(gray_l, gray_r, stereo=stereo, use_wls=use_wls)
     depth = sp.depth_from_disparity(disp, Q)
     roi = sp.sample_roi_depth(depth, disp, *ROI)

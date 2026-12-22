@@ -74,6 +74,13 @@ SGBM_P2_PER_PX = 32       # P2 = 32*cn*block^2 (must be > P1)
 REFERENCE_WIDTH = 352
 
 
+def calib_size(calib):
+    """(width, height) of the pictures a calibration belongs to. Webcam frames
+    of any other size do not fit its rectification maps."""
+    h, w = calib["Left_Map1"].shape[:2]
+    return w, h
+
+
 def num_disparities_for_width(width):
     """NUM_DISPARITIES scaled to `width`, multiple of 16, < width/2."""
     if not width or width == REFERENCE_WIDTH:
