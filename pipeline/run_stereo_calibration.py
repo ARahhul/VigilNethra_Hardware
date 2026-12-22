@@ -67,8 +67,11 @@ stage in the pipeline, so it can be run off-Pi on a desktop and the resulting
 .npz copied over, if Pi memory is ever contended.
 """
 import glob
+import json
 import os
+import shutil
 import sys
+import time
 import cv2
 import numpy as np
 
@@ -86,6 +89,16 @@ BOARD_ROWS = 4
 SQUARE_SIZE = 0.026  # meters, ruler-measured off the iPad screen
 
 IN_DIR = "calib_pairs"
+META_FILE = os.path.join(IN_DIR, "calib_meta.json")
+
+# Board geometry is now recorded by capture_calibration_pairs.py next to the
+# images it describes. Prefer it over the constants above (which describe
+# the legacy iPad board), so capture and solve cannot disagree.
+if os.path.exists(META_FILE):
+    with open(META_FILE) as _f:
+        _meta = json.load(_f)
+    BOARD_COLS, BOARD_ROWS = _meta["cols"], _meta["rows"]
+    SQUARE_SIZE = _meta["square_m"]
 OUT_NPZ = "stereo_calibration.npz"
 MIN_PAIRS_FOR_WARNING = 20  # fewer corners/view now -- lean on more views to compensate
 MIN_PAIRS_FLOOR = 15        # never let outlier rejection drop below this
@@ -232,11 +245,32 @@ def reject_outliers(ids, objpoints, imgL, imgR, img_shape, cal_flags, enabled):
     return ids, objpoints, imgL, imgR, retL, retR, retS, L, R
 
 
+def rectified_vertical_error(imgL, imgR, mls, dls, mrs, drs, RL, RR, PL, PR):
+    """Mean |yL - yR| (px) of the calibration corners after rectification.
+
+    The single most depth-relevant quality number: block matching searches
+    along one row, so any vertical mismatch between corresponding points
+    after rectification directly corrupts disparity. Reprojection RMS can
+    look fine while this is poor (e.g. a weakly constrained R between the
+    cameras). Aim for < 0.3px.
+    """
+    errs = []
+    for cl, cr in zip(imgL, imgR):
+        ul = cv2.undistortPoints(cl, mls, dls, R=RL, P=PL).reshape(-1, 2)
+        ur = cv2.undistortPoints(cr, mrs, drs, R=RR, P=PR).reshape(-1, 2)
+        errs.append(np.abs(ul[:, 1] - ur[:, 1]))
+    errs = np.concatenate(errs)
+    return float(errs.mean()), float(np.percentile(errs, 95))
+
+
 def main():
     dry_run = "--dry-run" in sys.argv
     reject = "--no-reject" not in sys.argv
     cal_flags = cv2.CALIB_RATIONAL_MODEL if "--rational" in sys.argv else 0
 
+    src = "calib_meta.json" if os.path.exists(META_FILE) else "legacy constants"
+    print(f"Board: {BOARD_COLS}x{BOARD_ROWS} inner corners, square "
+          f"{SQUARE_SIZE*1000:.2f}mm (from {src})")
     print("Detecting corners...")
     ids, objpoints, imgL, imgR, img_shape, n_found = detect_corners()
     usable = len(objpoints)
@@ -274,17 +308,49 @@ def main():
 
     baseline = np.linalg.norm(T)
     dropped = usable - len(objpoints)
+    vmean, v95 = rectified_vertical_error(imgL, imgR, mls, dls, mrs, drs, RL, RR, PL, PR)
+    fxL, fyL, fxR, fyR = mtxL[0, 0], mtxL[1, 1], mtxR[0, 0], mtxR[1, 1]
     print("\n--- Calibration complete ---")
-    print(f"Model: {model}")
+    print(f"Model: {model}   Resolution: {img_shape[0]}x{img_shape[1]}")
     print(f"Views used: {len(objpoints)}/{usable} ({dropped} dropped as outliers)")
     print(f"Left  RMS reprojection error: {retL:.4f}")
     print(f"Right RMS reprojection error: {retR:.4f}")
     print(f"Stereo RMS reprojection error: {ret_s:.4f}")
-    print(f"Baseline (measured from calibration): {baseline*100:.2f} cm")
+    print(f"Rectified vertical error: mean {vmean:.3f}px, 95th pct {v95:.3f}px "
+          f"(aim < 0.3 mean)")
+    print(f"Focal lengths px: L fx={fxL:.1f} fy={fyL:.1f} | R fx={fxR:.1f} fy={fyR:.1f}")
+    print(f"Baseline (measured from calibration): {baseline*100:.2f} cm "
+          f"(x={T[0,0]*100:.1f} y={T[1,0]*100:.1f} z={T[2,0]*100:.1f})")
+
+    # Consistency warnings: identical webcam models should agree closely.
+    warnings = []
+    if abs(fxL - fyL) / fxL > 0.03 or abs(fxR - fyR) / fxR > 0.03:
+        warnings.append("fx and fy differ by >3% in one camera (pixels are square "
+                        "on these sensors) -- poorly constrained; add more tilted, "
+                        "close-up and corner poses")
+    if abs(fxL - fxR) / fxL > 0.05:
+        warnings.append("left/right focal lengths differ by >5% on identical "
+                        "cameras -- likely weak data; add more poses")
+    if abs(T[2, 0]) > 0.1 * baseline:
+        warnings.append("one camera sits noticeably in front of the other "
+                        f"({T[2,0]*100:.1f}cm) -- mount both on one straight bar")
+    if T[0, 0] > 0:
+        warnings.append("T.x is positive: LEFT/RIGHT are swapped. Swap the two "
+                        "USB plugs (or LEFT_DEV/RIGHT_DEV) and re-capture")
+    if vmean > 0.5:
+        warnings.append("rectified vertical error is high -- depth will be noisy")
+    for w in warnings:
+        print(f"WARNING: {w}")
 
     if dry_run:
         print(f"\n--dry-run: NOT writing {OUT_NPZ}")
     else:
+        if os.path.exists(OUT_NPZ):
+            os.makedirs("archive", exist_ok=True)
+            backup = os.path.join("archive", time.strftime(
+                "stereo_calibration_%Y%m%dT%H%M%S.npz"))
+            shutil.copy2(OUT_NPZ, backup)
+            print(f"Previous calibration backed up to {backup}")
         np.savez(
             OUT_NPZ,
             mtxL=mtxL, distL=distL,
@@ -294,15 +360,20 @@ def main():
             RL=RL, RR=RR, PL=PL, PR=PR, Q=Q,
             Left_Map1=left_map[0], Left_Map2=left_map[1],
             Right_Map1=right_map[0], Right_Map2=right_map[1],
+            # quality record -- lets later tools see what they are relying on
+            image_size=np.array(img_shape), square_size_m=np.float64(SQUARE_SIZE),
+            stereo_rms=np.float64(ret_s), rect_vertical_err_px=np.float64(vmean),
         )
         print(f"Saved to {OUT_NPZ}")
+        print("Any depth_correction.json fitted to the old calibration is now "
+              "ignored automatically; re-run depth_correction.py.")
 
     print("\nRule of thumb: RMS < 0.5 is good, 0.5-1.0 is usable but check "
           "results carefully, > 1.0 means re-shoot more/better pairs before "
           "trusting any depth output from this calibration.")
-    print("Sanity-check the baseline against a ruler measurement of your rig "
-          "(~9.6cm here) -- a wildly wrong baseline invalidates the "
-          "calibration no matter how good the RMS looks.")
+    print("Sanity-check the baseline against a ruler measurement between the "
+          "two lens centres (~74cm on this rig) -- a wrong baseline means a "
+          "wrong square size or bad data, whatever the RMS says.")
 
 
 if __name__ == "__main__":

@@ -24,8 +24,7 @@ import time
 
 import cv2
 
-LEFT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0"
-RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
+from rig_devices import LEFT_DEV, RIGHT_DEV  # port mapping lives in rig_devices.py
 
 WIDTH, HEIGHT = 352, 288
 TEST_SECONDS = int(sys.argv[1]) if len(sys.argv) > 1 else 30

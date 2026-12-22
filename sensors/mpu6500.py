@@ -17,9 +17,8 @@ REGISTER MAP
 DEFAULT RANGES
     Accel +/-2g (16384 LSB/g), gyro +/-250 deg/s (131 LSB/(deg/s)) -- the
     most sensitive ranges, appropriate for a rig moving by hand/on a slow
-    platform rather than absorbing hard shocks. Change ACCEL_CONFIG /
-    GYRO_CONFIG + the scale constants together if the rig later needs a
-    wider range.
+    platform rather than absorbing hard shocks. For crash recording use
+    MPU6500(accel_range_g=8): a bump easily passes 2 g and would be cut off.
 
 Run on the Pi:
     python3 sync_clock.py --start      # once, before starting any sensor
@@ -55,10 +54,15 @@ ACCEL_XOUT_H = 0x3B
 
 ACCEL_SCALE = 16384.0   # LSB per g, at +/-2g
 GYRO_SCALE = 131.0      # LSB per deg/s, at +/-250 deg/s
+ACCEL_RANGES = {2: 0x00, 4: 0x08, 8: 0x10, 16: 0x18}   # g -> ACCEL_CONFIG bits
 
 
 class MPU6500:
-    def __init__(self, bus_num=1, addr=MPU_ADDR, bias_file=BIAS_FILE):
+    def __init__(self, bus_num=1, addr=MPU_ADDR, bias_file=BIAS_FILE, accel_range_g=2):
+        if accel_range_g not in ACCEL_RANGES:
+            raise ValueError(f"accel_range_g must be one of {sorted(ACCEL_RANGES)}")
+        self.accel_range_g = accel_range_g
+        self.accel_scale = ACCEL_SCALE * 2 / accel_range_g      # LSB per g
         self.bus = SMBus(bus_num)
         self.addr = addr
         # Gyro zero-offset, subtracted from every read. See calibrate_gyro().
@@ -85,7 +89,7 @@ class MPU6500:
         self.bus.write_byte_data(self.addr, SMPLRT_DIV, 0x00)
         self.bus.write_byte_data(self.addr, CONFIG, 0x00)
         self.bus.write_byte_data(self.addr, GYRO_CONFIG, 0x00)   # +/-250 dps
-        self.bus.write_byte_data(self.addr, ACCEL_CONFIG, 0x00)  # +/-2g
+        self.bus.write_byte_data(self.addr, ACCEL_CONFIG, ACCEL_RANGES[self.accel_range_g])
 
     @staticmethod
     def _to_signed16(high, low):
@@ -95,9 +99,9 @@ class MPU6500:
     def read(self, apply_bias=True):
         """One (ax, ay, az, gx, gy, gz) sample in g and deg/s."""
         data = self.bus.read_i2c_block_data(self.addr, ACCEL_XOUT_H, 14)
-        ax = self._to_signed16(data[0], data[1]) / ACCEL_SCALE
-        ay = self._to_signed16(data[2], data[3]) / ACCEL_SCALE
-        az = self._to_signed16(data[4], data[5]) / ACCEL_SCALE
+        ax = self._to_signed16(data[0], data[1]) / self.accel_scale
+        ay = self._to_signed16(data[2], data[3]) / self.accel_scale
+        az = self._to_signed16(data[4], data[5]) / self.accel_scale
         # data[6:8] is temperature -- unused here
         gx = self._to_signed16(data[8], data[9]) / GYRO_SCALE
         gy = self._to_signed16(data[10], data[11]) / GYRO_SCALE

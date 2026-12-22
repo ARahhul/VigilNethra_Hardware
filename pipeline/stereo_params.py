@@ -55,6 +55,33 @@ DISP12_MAX_DIFF = 1       # left-right consistency check
 WLS_LAMBDA = 8000.0
 WLS_SIGMA = 1.5
 
+# --- SGBM (semi-global matching) ---
+# StereoBM matches each block independently, which is what produces the
+# rig's ~10% gross "2x too far" failures on repetitive/weak texture. SGBM
+# adds smoothness costs along 3 (MODE_SGBM_3WAY) scan directions, which
+# rejects most of those ambiguous matches and gives better sub-pixel
+# disparity. 3WAY is chosen over full 8-path SGBM because it needs a
+# fraction of the memory (the Pi Zero 2 W has ~420MB) at near-equal quality.
+MATCHER = "bm"            # "bm" (fast) or "sgbm" (more accurate, slower)
+SGBM_BLOCK_SIZE = 5       # SGBM works best with smaller blocks than BM
+SGBM_UNIQUENESS_RATIO = 10
+SGBM_P1_PER_PX = 8        # P1 = 8*cn*block^2  (OpenCV-recommended scaling)
+SGBM_P2_PER_PX = 32       # P2 = 32*cn*block^2 (must be > P1)
+
+# numDisparities was tuned at 352px wide. When the calibration resolution
+# changes, the same physical near-limit needs proportionally more disparity
+# levels, still capped below half the width (see HARD UPPER BOUND above).
+REFERENCE_WIDTH = 352
+
+
+def num_disparities_for_width(width):
+    """NUM_DISPARITIES scaled to `width`, multiple of 16, < width/2."""
+    if not width or width == REFERENCE_WIDTH:
+        return NUM_DISPARITIES
+    n = int(round(NUM_DISPARITIES * width / REFERENCE_WIDTH / 16.0)) * 16
+    cap = ((width // 2) - 1) // 16 * 16
+    return max(16, min(n, cap))
+
 
 def add_to_path():
     """Make this module importable from diagnostics/ in the repo layout.
@@ -70,16 +97,39 @@ def add_to_path():
             return
 
 
-def make_matcher(block_size=BLOCK_SIZE, filtered=True, **overrides):
-    """Build a StereoBM matcher with the project's tuned post-filters.
+def make_matcher(block_size=None, filtered=True, algo=None, width=None, **overrides):
+    """Build a stereo matcher with the project's tuned post-filters.
 
+    algo: "bm" (StereoBM, default MATCHER) or "sgbm" (StereoSGBM 3-way).
+    width: frame width, so numDisparities scales with the calibration
+        resolution (see num_disparities_for_width). None = tuned 352px value.
     filtered=False gives plain block matching (the pre-post-filter behaviour),
     for A/B comparison. Individual settings can be overridden by name, which is
     what stereobm_sweep.py uses to explore the parameter space.
     """
+    algo = (algo or MATCHER).lower()
+    num_disp = overrides.get("numDisparities", num_disparities_for_width(width))
+
+    if algo == "sgbm":
+        bs = block_size or SGBM_BLOCK_SIZE
+        return cv2.StereoSGBM_create(
+            minDisparity=0,
+            numDisparities=num_disp,
+            blockSize=bs,
+            P1=overrides.get("P1", SGBM_P1_PER_PX * bs * bs),
+            P2=overrides.get("P2", SGBM_P2_PER_PX * bs * bs),
+            disp12MaxDiff=overrides.get("disp12MaxDiff", DISP12_MAX_DIFF),
+            preFilterCap=overrides.get("preFilterCap", PRE_FILTER_CAP),
+            uniquenessRatio=overrides.get("uniquenessRatio", SGBM_UNIQUENESS_RATIO),
+            speckleWindowSize=overrides.get("speckleWindowSize", SPECKLE_WINDOW_SIZE),
+            speckleRange=overrides.get("speckleRange", SPECKLE_RANGE),
+            mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+    if algo != "bm":
+        raise ValueError(f"unknown matcher {algo!r} (use 'bm' or 'sgbm')")
+
     stereo = cv2.StereoBM_create(
-        numDisparities=overrides.get("numDisparities", NUM_DISPARITIES),
-        blockSize=block_size)
+        numDisparities=num_disp,
+        blockSize=block_size or BLOCK_SIZE)
     if not filtered:
         return stereo
     stereo.setPreFilterCap(overrides.get("preFilterCap", PRE_FILTER_CAP))
@@ -165,6 +215,129 @@ def verify_orientation(gray_l, gray_r, stereo=None, min_ratio=2.0, raise_on_fail
     return ok, n_cfg, n_swp
 
 
+class PairGeometryError(RuntimeError):
+    """Raised when the live camera pair no longer matches the calibration."""
+
+
+def check_pair_geometry(gray_l, gray_r, max_vertical_px=2.0, min_matches=15):
+    """Feature-based check that the RECTIFIED pair matches the calibration.
+
+    WHY THIS EXISTS (on top of verify_orientation)
+        verify_orientation compares matcher valid-pixel counts, which is
+        weak on low-texture scenes: on 2026-12-10 the cameras were re-plugged
+        into each other's hub ports and it passed (4289 vs 3136 px) while
+        every real correspondence sat at NEGATIVE disparity. Matching ORB
+        features directly measures the two things that matter:
+          * sign of the horizontal shift: xL - xR must be > 0 for a correctly
+            ordered pair (negative => LEFT/RIGHT swapped);
+          * vertical offset after rectification: should be < ~1-2px. Large
+            values mean a camera moved since calibration, and block matching
+            then silently finds wrong or no correspondences.
+
+    Returns a dict: n (inlier matches), dx_median, dy_median, dy_abs_mean,
+    swapped (bool), misaligned (bool), conclusive (bool -- enough matches).
+    """
+    orb = cv2.ORB_create(3000)
+    kl, dl = orb.detectAndCompute(gray_l, None)
+    kr, dr = orb.detectAndCompute(gray_r, None)
+    out = dict(n=0, dx_median=float("nan"), dy_median=float("nan"),
+               dy_abs_mean=float("nan"), swapped=False, misaligned=False,
+               conclusive=False)
+    if dl is None or dr is None or len(kl) < min_matches or len(kr) < min_matches:
+        return out
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(dl, dr)
+    if len(matches) < min_matches:
+        return out
+    pl = np.float32([kl[m.queryIdx].pt for m in matches])
+    pr = np.float32([kr[m.trainIdx].pt for m in matches])
+    # Geometric outlier rejection that does NOT assume rectification is good
+    # (a fundamental-matrix RANSAC), so a badly misaligned pair is measured
+    # rather than filtered away.
+    _, mask = cv2.findFundamentalMat(pl, pr, cv2.FM_RANSAC, 1.5, 0.99)
+    if mask is None:
+        return out
+    keep = mask.ravel() == 1
+    if keep.sum() < min_matches:
+        return out
+    d = pl[keep] - pr[keep]
+    out.update(n=int(keep.sum()),
+               dx_median=float(np.median(d[:, 0])),
+               dy_median=float(np.median(d[:, 1])),
+               dy_abs_mean=float(np.mean(np.abs(d[:, 1]))),
+               conclusive=True)
+    out["swapped"] = (d[:, 0] < 0).mean() > 0.7
+    out["misaligned"] = abs(out["dy_median"]) > max_vertical_px
+    return out
+
+
+def robust_combine(values, k=3.0):
+    """Combine per-frame depth medians: (value, spread_m, n_used) or (None,..).
+
+    Median of the frame medians after rejecting frames more than k robust
+    standard deviations (1.4826*MAD) away. This is what removes the rig's
+    occasional ~2x-too-far single-frame failures from the logged value
+    instead of merely flagging them afterwards, and averaging N frames cuts
+    random matcher noise by roughly sqrt(N).
+    """
+    v = np.asarray([x for x in values if x is not None and np.isfinite(x)], float)
+    if v.size == 0:
+        return None, None, 0
+    med = float(np.median(v))
+    sigma = 1.4826 * float(np.median(np.abs(v - med)))
+    if sigma > 0 and v.size >= 3:
+        v = v[np.abs(v - med) <= k * sigma]
+    med = float(np.median(v))
+    spread = 1.4826 * float(np.median(np.abs(v - med))) if v.size >= 2 else 0.0
+    return med, spread, int(v.size)
+
+
+def calib_fingerprint(path):
+    """Short SHA-256 of the calibration file -- ties corrections to it."""
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+CORRECTION_FILE = "depth_correction.json"
+
+
+def load_correction(calib_path, matcher, path=CORRECTION_FILE):
+    """The fitted known-distance correction for THIS calibration + matcher.
+
+    Returns dict(a, b, ...) or None. A correction is only valid for the
+    exact calibration it was measured against (see depth_correction.py), so
+    a fingerprint mismatch returns None with a warning instead of silently
+    applying a stale fit to a re-calibrated or re-mounted rig -- which was
+    the original objection to any fixed fudge factor here.
+    """
+    import json
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        data = json.load(f)
+    fp = calib_fingerprint(calib_path)
+    if data.get("calib_fingerprint") != fp:
+        print(f"NOTE: {path} was fitted for a different calibration "
+              f"({data.get('calib_fingerprint')} vs {fp}) -- NOT applied. "
+              f"Re-run depth_correction.py.")
+        return None
+    fit = data.get("fits", {}).get(matcher)
+    if fit is None:
+        print(f"NOTE: {path} has no fit for matcher {matcher!r} -- not applied.")
+    return fit
+
+
+def apply_correction(depth_m, fit):
+    """Apply 1/Z_true = a/Z_meas + b (a disparity scale + offset model)."""
+    if depth_m is None or fit is None:
+        return depth_m
+    inv = fit["a"] / depth_m + fit["b"]
+    return float(1.0 / inv) if inv > 0 else None
+
+
 def depth_from_disparity(disp, Q):
     """Metric depth from disparity, without building a point cloud.
 
@@ -185,6 +358,11 @@ def depth_from_disparity(disp, Q):
     camera mount and a re-calibration; deliberately NOT corrected here with
     a fudge factor, since a scale constant would hide the real cause and
     would not transfer to a re-mounted rig.
+
+    Any residual bias AFTER a good re-calibration is handled separately and
+    explicitly by depth_correction.py: it is measured against known
+    distances, stored with the calibration's fingerprint, and refused
+    (load_correction) if the calibration changes. This function stays raw.
     """
     denom = Q[3, 2] * disp + Q[3, 3]
     with np.errstate(divide="ignore", invalid="ignore"):

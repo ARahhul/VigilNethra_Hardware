@@ -19,7 +19,55 @@ capture chessboard pairs -> calibrate + rectify -> verify alignment
 
 ---
 
+## Record a drive and upload it
+
+The rig records a drive with every sensor on one clock, and turns it into two
+files that the [VigilNetra site](https://github.com/ARahhul/VIE-) reads directly.
+
+**1. Record**, on the Pi:
+
+```bash
+python3 record_incident.py --seconds 60 --tag test
+```
+
+Both webcams at 640×480 and 30 fps, the motion sensor at 100 Hz, GPS, and the
+impact switches. When it stops, `export_incident.py` runs by itself. That takes
+about 1 to 3 times as long as the recording.
+
+**2. Download**, from any phone or laptop on the same Wi-Fi: open
+`http://<pi-ip>:8080`. Each drive has a player and two buttons.
+
+| File | What is in it |
+|------|---------------|
+| `<name>_video.mp4` | Left webcam, H.264, 15 fps, plays in real time |
+| `<name>_sensor_log.json` | Acceleration (m/s²), GPS, measured distance ahead (`depth_m`) and switch hits (`impact_switch`). `t = 0` is the first video frame |
+
+**3. Upload** both files on the site. If a switch was hit, leave the accident
+time empty: the site reads it from the log. If nothing was hit, the site asks
+for the time.
+
+The page is read-only and has no password: anyone on the same Wi-Fi can watch
+and download the recordings. To start it at boot, add this to `crontab -e`:
+
+```
+@reboot sleep 5; cd /home/vie && /usr/bin/python3 pi_web.py >> /home/vie/pi_web.log 2>&1
+```
+
+**A distance is left out rather than guessed.** There is no reading when the
+surface is too plain or too close (under about 0.34 m), when the matches
+disagree, or when a webcam has moved since the calibration. Distances are not
+final yet: the webcams still need a checkerboard calibration at their new
+spacing.
+
+Checks that need no hardware: `python3 test_incident.py`.
+
+---
+
 ## Quick start — running the pipeline
+
+> The stages below were written for the first, wide rig (webcams 73.6 cm apart,
+> 352×288). The steps are the same today; the distances and ranges they quote
+> are not. See [Hardware](#1-hardware) for the current rig.
 
 Everything runs **on the Pi**, headless over SSH, from the home directory (see
 [Software setup](#2-software-setup) below to get there first). Run these stages
@@ -214,13 +262,19 @@ scene-dependent rather than sporadic noise.
 
 | Item | Detail |
 |------|--------|
-| Compute | Raspberry Pi (armv7l, Debian/Raspbian, kernel 6.18.x) |
-| Cameras | 2× identical USB (UVC) webcams, MJPEG-capable |
+| Compute | Raspberry Pi Zero 2 W (armv7l, Debian/Raspbian, kernel 6.18.x) |
+| Cameras | 2× identical USB (UVC) webcams, recorded at 640×480 as the JPEGs they send |
 | USB | Both cameras on the same USB hub (root device `3f980000.usb`) |
-| Baseline | **73.56 cm** (recovered by calibration; tape-measured ~75 cm). Originally ~9.6 cm — see note below |
+| Baseline | **10.3 cm** between the lenses since 21 Dec 2026, to fit the toy car (73.6 cm in August, ~9.6 cm before that — see note below) |
 | Calibration target | Chessboard displayed full-screen on a 10.2in iPad (7th/8th/9th gen share this panel), **6×5 squares → 5×4 inner corners**, **26 mm** square size (ruler-measured off the screen) |
+| Motion sensor | MPU-6500 at I²C address 0x68 (SDA pin 3, SCL pin 5) |
+| GPS | NEO-6M on the header UART, 9600 baud (GPS TX → pin 10, GPS RX → pin 8) |
+| Impact switches | One lever limit switch per side, COM to the GPIO and NO to ground. Front GPIO17 (pin 11) and back GPIO27 (pin 13) are wired; left GPIO22 (pin 15) and right GPIO23 (pin 16) are planned |
+| SIM module | SIM800L, planned |
 
-> **Why the baseline was changed:** `disparity(px) = focal_length(px) × baseline / distance`.
+Pins and ports are set in one file, `sensors/hw_config.py`.
+
+> **Why the baseline was changed in August:** `disparity(px) = focal_length(px) × baseline / distance`.
 > At the original ~9.6cm baseline, a 15m-distant object produces only ~2.5px
 > of disparity — physically unresolvable, not a tuning problem. Widening
 > to ~75-80cm brings 15m back into a workable ~20px of disparity, at the cost
@@ -236,13 +290,13 @@ scene-dependent rather than sporadic noise.
 
 | Role | USB hub port | Device path |
 |------|--------------|-------------|
-| **LEFT** | 1.3 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0` |
+| **LEFT** | 1.4 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.4:1.0-video-index0` |
 | **RIGHT** | 1.2 | `/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0` |
 
-> ⚠️ The device paths are **hardcoded** in every script. They are keyed to the
-> *physical USB port*, not the camera, so they stay stable across reboots — **but
-> if you move a camera to a different port, you must re-run `lr_identify.py` and
-> update the paths.**
+> ⚠️ The device paths live in **one file**, `pipeline/rig_devices.py`. They are
+> keyed to the *physical USB port*, not the camera, so they stay stable across
+> reboots — **but if you move a camera to a different port, re-run
+> `lr_identify.py` and update that file.**
 
 ---
 
@@ -284,9 +338,10 @@ v4l2-ctl -d /dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0 --
 ```
 
 > **Resolution note:** 320×240 is *not* a supported discrete MJPEG size on these
-> cameras. The project standardised on **352×288** (nearest 4:3 match). Keep this
-> consistent across capture and depth stages — calibration intrinsics are tied to
-> the resolution they were computed at.
+> cameras. The first rig used **352×288**; recordings are now **640×480**, which
+> cuts the depth error of a one-pixel mismatch by about 45%. A 352×288
+> calibration still works: 352×288 is the whole 640×480 picture, squeezed, and
+> `mode_map.py` holds the exact scaling.
 
 ### 2.3 Get the code onto the Pi
 
@@ -295,7 +350,7 @@ into the home directory (they expect to run from a directory that also contains
 `calib_pairs/` and `stereo_calibration.npz`):
 
 ```bash
-scp pipeline/*.py diagnostics/*.py diagnostics/*.sh sensors/*.py vie@<pi-ip>:~/
+scp pipeline/*.py diagnostics/*.py diagnostics/*.sh sensors/*.py web/*.py tests/*.py vie@<pi-ip>:~/
 ```
 
 ---
@@ -336,7 +391,16 @@ Hardware/
 │   ├── run_stereo_calibration.py      (Stage 2)
 │   ├── rectify_check.py               (Stage 3)
 │   ├── disparity_test.py              (Stage 4)
-│   └── stereo_params.py               (shared matcher config + depth math)
+│   ├── stereo_params.py               (shared matcher config + depth math)
+│   ├── depth_engine.py                (the distance ahead, computed one way everywhere)
+│   ├── camera_io.py                   (both webcams, opened once and kept open)
+│   ├── rig_devices.py                 (which USB port is left and right)
+│   ├── lock_cameras.py                (freeze exposure and white balance)
+│   ├── mode_map.py                    (352×288 calibration on 640×480 pictures)
+│   ├── realign_far.py                 (undo a small camera nudge from a far view)
+│   ├── selfcal_extrinsics.py          (camera angles from ordinary scenes)
+│   ├── depth_correction.py            (accuracy against a tape measure)
+│   └── depth_view.py                  (picture of what the depth sees)
 ├── diagnostics/                 <- exploratory + verification tools
 │   ├── lr_identify.py                 (which camera is which)
 │   ├── dual_capture_test.py           (fps / inter-camera skew)
@@ -348,11 +412,22 @@ Hardware/
 │   ├── stereobm_sweep.py              (StereoBM parameter sweep)
 │   ├── reanalyze_depth.py             (re-measure depth over ROIs)
 │   └── run_test.sh                    (capture test + memory logging)
-├── sensors/                      <- MPU-6500 + Pi Camera, independent of the stereo pair
+├── sensors/                      <- recording, and every sensor besides the webcams
+│   ├── record_incident.py             (record a drive: webcams, IMU, GPS, switches)
+│   ├── export_incident.py             (turn it into the two files the site reads)
+│   ├── hw_config.py                   (every pin and port)
+│   ├── impact_monitor.py              (impact switches)
+│   ├── gps_reader.py                  (NEO-6M)
+│   ├── sim_modem.py                   (SIM800L, not wired yet)
+│   ├── test_hardware.py               (check each part on its own)
 │   ├── sync_clock.py                  (shared wall-clock session, everything stamps off this)
 │   ├── record_session.py              (Stage 5: depth+IMU log + separate video file)
 │   ├── mpu6500.py                     (I2C IMU driver + CSV logger)
 │   └── picam_record.py                (CSI camera recorder + per-frame timestamp log)
+├── web/
+│   └── pi_web.py                      (watch and download recordings over Wi-Fi)
+├── tests/
+│   └── test_incident.py               (recorder, exporter and page, no hardware needed)
 └── docs/
     └── session_log_summary.txt        (Pi diagnostics findings, 2026-08-19)
 ```

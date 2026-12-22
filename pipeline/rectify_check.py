@@ -8,8 +8,7 @@ import time
 import cv2
 import numpy as np
 
-LEFT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.2:1.0-video-index0"
-RIGHT_DEV = "/dev/v4l/by-path/platform-3f980000.usb-usb-0:1.3:1.0-video-index0"
+from rig_devices import LEFT_DEV, RIGHT_DEV  # port mapping lives in rig_devices.py
 WIDTH, HEIGHT = 352, 288
 WARMUP_FRAMES = 10
 LINE_SPACING = 25

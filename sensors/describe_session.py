@@ -152,11 +152,11 @@ def describe(rows, window):
         lo, hi = min(good), max(good)
         med = statistics.median(good)
         A(f"  Distance to whatever was centred in frame stayed around "
-          f"{med:.1f}m")
-        A(f"  Range across usable readings: {lo:.1f}m to {hi:.1f}m")
+          f"{med:.2f}m")
+        A(f"  Range across usable readings: {lo:.2f}m to {hi:.2f}m")
         if len(good) > 1:
             spread = statistics.stdev(good)
-            A(f"  Spread (std dev): {spread:.2f}m")
+            A(f"  Spread (std dev): {spread:.3f}m")
             drift = good[-1] - good[0]
             if abs(drift) < max(0.15, 3 * spread):
                 A("  No clear approach or recession -- consistent with a "
@@ -197,17 +197,43 @@ def describe(rows, window):
         A("  These match this rig's known ~2x-too-far failure mode. Treat")
         A("  them as measurement errors, not as the object jumping.")
 
+    # Newer logs (2026-12-10+) say whether a known-distance correction was
+    # applied and how many frames each row combined; older logs lack these
+    # columns and keep the original measured caveats.
+    corrected = any(r.get("corrected") == "1" for r in rows)
+    frames = [fnum(r, "frames_used") for r in rows if fnum(r, "frames_used")]
+    spreads = [fnum(r, "depth_spread_m") for r in rows
+               if fnum(r, "depth_spread_m") is not None and fnum(r, "frames_used")
+               and fnum(r, "frames_used") >= 3]
+    matcher = next((r.get("matcher") for r in rows if r.get("matcher")), None)
+
     A("")
     A("HOW TO READ THIS -- rig limitations, measured not assumed")
-    A(f"  * Readings run about {KNOWN_LOW_BIAS_PCT:.0f}% LOW versus a ruler. A "
-      f"reported 2.4m is nearer 2.6m in reality.")
-    A(f"  * Good readings repeat to about {TYPICAL_PRECISION_PCT:.0f}%. Do not "
-      f"read meaning into changes smaller than that.")
-    A(f"  * About {GROSS_FAILURE_RATE_PCT}% of raw readings fail outright and "
-      f"read ~2x too far; that is what the suspect list above catches.")
+    if corrected:
+        A("  * Distances are corrected against known-distance measurements for")
+        A("    THIS calibration (depth_correction.json lists the residual error")
+        A("    per test distance). depth_raw_m holds the uncorrected values.")
+    else:
+        A(f"  * No known-distance correction applied. Before the 2026-12-10 "
+          f"rework readings ran about {KNOWN_LOW_BIAS_PCT:.0f}% LOW; run "
+          f"depth_correction.py to measure and remove the bias.")
+    if frames:
+        A(f"  * Each row combines ~{statistics.median(frames):.0f} stereo frames"
+          f"{' (' + matcher + ')' if matcher else ''}; single-frame outliers are")
+        A("    rejected before averaging.")
+    if spreads:
+        A(f"  * Typical frame-to-frame spread within a row: "
+          f"{statistics.median(spreads)*100:.1f}cm. Changes smaller than about")
+        A("    twice that are noise.")
+    else:
+        A(f"  * Good readings repeat to about {TYPICAL_PRECISION_PCT:.0f}%. Do not "
+          f"read meaning into changes smaller than that.")
+    A(f"  * About {GROSS_FAILURE_RATE_PCT}% of raw single-frame readings fail "
+      f"outright and read ~2x too far; multi-frame rows reject most of them,")
+    A("    and the suspect list above catches what remains.")
     A("  * Depth is sampled from a small box at the CENTRE of frame only.")
     A("    It describes whatever was centred, which may not be the subject.")
-    A("  * The Pi Camera video is a separate file and is not analysed here.")
+    A("  * The scene video is a separate file and is not analysed here.")
     return "\n".join(out)
 
 

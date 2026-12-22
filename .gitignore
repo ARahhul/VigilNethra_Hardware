@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+
+# Made on the Pi, specific to one rig
+stereo_calibration*.npz
+calib_pairs*/
+recordings/
+sessions/
